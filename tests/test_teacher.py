@@ -1,5 +1,6 @@
 import unittest
 
+from app import _build_scenes
 from pyspark_teacher.animation import build_scene
 from pyspark_teacher.csv_io import parse_value, read_csv, rows_to_csv
 from pyspark_teacher.engine import execute_pipeline
@@ -7,6 +8,45 @@ from pyspark_teacher.parser import PipelineError, parse_pipeline
 
 
 class PipelineTests(unittest.TestCase):
+    def test_dim_player_dataframe_pipeline_builds_actual_operation_scenes(self):
+        pipeline = parse_pipeline(
+            '''result = (
+                dim_player_df.filter(F.col("games") > 0)
+                  .groupBy("team")
+                  .agg(
+                      F.collect_set("player_name").alias("players"),
+                      F.collect_list("player_name").alias("appearances"),
+                      F.max(F.struct("points", "player_name")).alias("leader"),
+                  )
+                  .select(
+                      "team",
+                      F.array_sort("players").alias("players"),
+                      "appearances",
+                      "leader",
+                  )
+            )'''
+        )
+        result = execute_pipeline(
+            pipeline,
+            [
+                {"team": "red", "player_name": "Ari", "points": 8, "games": 2},
+                {"team": "red", "player_name": "Bo", "points": 12, "games": 3},
+                {"team": "red", "player_name": "Ari", "points": 15, "games": 1},
+                {"team": "blue", "player_name": "Cy", "points": 9, "games": 0},
+            ],
+        )
+        scenes = _build_scenes(result, pipeline)
+        self.assertEqual(
+            [scene.operation for scene in scenes],
+            ["filter", "groupBy", "agg", "select"],
+        )
+        self.assertTrue(all(scene.frames for scene in scenes))
+        self.assertEqual(scenes[0].input_dataframe, result.steps[0].before)
+        self.assertEqual(scenes[0].output_dataframe, result.steps[0].after)
+        self.assertTrue(any(frame.phase == "Duplicate removed" for frame in scenes[2].frames))
+        self.assertTrue(any(frame.phase == "Comparing structs" for frame in scenes[2].frames))
+        self.assertTrue(any(frame.phase == "Sorting array elements" for frame in scenes[3].frames))
+
     def test_filter_scene_marks_kept_and_discarded_source_rows(self):
         pipeline = parse_pipeline('result = df.filter(F.col("score") >= 4)')
         result = execute_pipeline(
@@ -49,6 +89,7 @@ class PipelineTests(unittest.TestCase):
             if frame.highlighted_input == (1,)
         )
         self.assertEqual(red_assignment.groups[0].label, "team='red'")
+        self.assertEqual(red_assignment.groups[0].indices, (0, 1))
 
         aggregate_scene = build_scene(
             aggregate_step.before,
@@ -61,14 +102,121 @@ class PipelineTests(unittest.TestCase):
             aggregate_step.explanation,
         )
         dedupe_frame = next(
-            frame for frame in aggregate_scene.frames if frame.phase == "Removing duplicates"
+            frame for frame in aggregate_scene.frames if frame.phase == "Duplicate removed"
         )
         self.assertEqual(dedupe_frame.duplicate_input, (1,))
         collect_frame = next(
-            frame for frame in aggregate_scene.frames if frame.phase == "Collecting values"
+            frame for frame in aggregate_scene.frames
+            if frame.phase == "Duplicate retained"
         )
-        self.assertEqual(collect_frame.input_indices, (0, 1))
+        self.assertEqual(collect_frame.input_indices, (1,))
+        self.assertEqual(collect_frame.array_progress.placed_count, 2)
         self.assertEqual(aggregate_scene.output_dataframe[0]["all_items"], ["pear", "pear"])
+
+    def test_collect_set_progress_removes_duplicates_and_shows_actual_result(self):
+        pipeline = parse_pipeline(
+            'result = df.groupBy("team").agg('
+            'F.collect_set("item").alias("items"))'
+        )
+        result = execute_pipeline(
+            pipeline,
+            [
+                {"team": "red", "item": "pear"},
+                {"team": "red", "item": "pear"},
+                {"team": "red", "item": "apple"},
+            ],
+        )
+        step = result.steps[-1]
+        scene = build_scene(
+            step.before,
+            step.operation,
+            {
+                "aggregates": pipeline.operations[-1].arguments,
+                "group_columns": pipeline.operations[0].arguments,
+            },
+            step.after,
+            step.explanation,
+        )
+        duplicate = next(frame for frame in scene.frames if frame.phase == "Duplicate removed")
+        self.assertEqual(duplicate.array_progress.output_values, ("pear",))
+        self.assertEqual(duplicate.array_progress.placed_count, 1)
+        final = next(frame for frame in scene.frames if frame.phase == "Collected array")
+        self.assertEqual(final.generated_output, (0,))
+        self.assertEqual(final.array_progress.output_values, ("pear", "apple"))
+
+    def test_sorted_collect_set_shows_unsorted_collection_before_sorted_output(self):
+        pipeline = parse_pipeline(
+            'result = df.groupBy("team").agg('
+            'F.array_sort(F.collect_set("item")).alias("items"))'
+        )
+        result = execute_pipeline(
+            pipeline,
+            [
+                {"team": "red", "item": "pear"},
+                {"team": "red", "item": "apple"},
+                {"team": "red", "item": "pear"},
+            ],
+        )
+        step = result.steps[-1]
+        scene = build_scene(
+            step.before,
+            step.operation,
+            {
+                "aggregates": pipeline.operations[-1].arguments,
+                "group_columns": pipeline.operations[0].arguments,
+            },
+            step.after,
+            step.explanation,
+        )
+        collecting = [
+            frame for frame in scene.frames
+            if frame.array_progress is not None and frame.array_progress.mode == "collect"
+        ]
+        self.assertEqual(collecting[0].array_progress.output_values, ("pear",))
+        self.assertEqual(collecting[1].array_progress.output_values, ("pear", "apple"))
+        sorting = [
+            frame for frame in scene.frames
+            if frame.phase == "Sorting array elements"
+        ]
+        self.assertEqual(sorting[-1].array_progress.input_values, ("pear", "apple"))
+        self.assertEqual(sorting[-1].array_progress.output_values, ("apple", "pear"))
+        self.assertEqual(result.rows[0]["items"], ["apple", "pear"])
+
+    def test_max_struct_scene_uses_lexicographic_spark_null_ordering(self):
+        pipeline = parse_pipeline(
+            'result = df.groupBy("team").agg('
+            'F.max(F.struct("score", "name")).alias("best"))'
+        )
+        result = execute_pipeline(
+            pipeline,
+            [
+                {"team": "red", "score": None, "name": "Zoe"},
+                {"team": "red", "score": 1, "name": "Amy"},
+                {"team": "red", "score": 1, "name": None},
+            ],
+        )
+        step = result.steps[-1]
+        scene = build_scene(
+            step.before,
+            step.operation,
+            {
+                "aggregates": pipeline.operations[-1].arguments,
+                "group_columns": pipeline.operations[0].arguments,
+            },
+            step.after,
+            step.explanation,
+        )
+        comparisons = [
+            frame for frame in scene.frames if frame.phase == "Comparing structs"
+        ]
+        self.assertEqual(comparisons[1].struct_progress.comparison, 1)
+        self.assertEqual(comparisons[2].struct_progress.comparison, -1)
+        self.assertEqual(comparisons[2].struct_progress.selected_index, 1)
+        selected = next(
+            frame for frame in scene.frames if frame.phase == "Selected maximum struct"
+        )
+        self.assertEqual(selected.generated_output, (0,))
+        self.assertEqual(scene.output_dataframe[0]["best"], {"score": 1, "name": "Amy"})
 
     def test_array_sort_scene_uses_source_and_result_elements(self):
         pipeline = parse_pipeline(

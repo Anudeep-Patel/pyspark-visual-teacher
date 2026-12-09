@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import html
 import json
 import time
 from typing import Any
@@ -14,6 +13,7 @@ from pyspark_teacher.animation import AnimationScene, build_scene, purpose_for
 from pyspark_teacher.csv_io import read_csv, rows_to_csv
 from pyspark_teacher.engine import ExecutionResult, execute_pipeline
 from pyspark_teacher.parser import Operation, Pipeline, PipelineError, parse_pipeline
+from pyspark_teacher.renderer import dataframe_change_summary, render_scene
 
 SAMPLE_ROWS = [
     {"category": "fruit", "item": "pear", "score": 4},
@@ -71,170 +71,7 @@ def _same_rows(
     return sorted(actual_rows) == sorted(expected_rows)
 
 
-def _row_cards(
-    rows: tuple[dict[str, Any], ...],
-    indices: tuple[int, ...],
-    *,
-    highlighted: tuple[int, ...] = (),
-    discarded: tuple[int, ...] = (),
-    duplicates: tuple[int, ...] = (),
-) -> None:
-    if not indices:
-        st.caption("No rows in this view.")
-        return
-    selected_indices = indices
-    if len(indices) > 30:
-        active = set(highlighted) | set(discarded) | set(duplicates)
-        focus = next((index for index in reversed(indices) if index in active), indices[0])
-        start = min(max(focus - 14, 0), len(indices) - 30)
-        selected_indices = indices[start:start + 30]
-        st.caption(f"Showing 30 of {len(indices)} rows.")
-    highlighted_set = set(highlighted)
-    discarded_set = set(discarded)
-    duplicate_set = set(duplicates)
-    cards = []
-    for index in selected_indices:
-        row = rows[index]
-        if index in discarded_set:
-            status, state_class = "Discarded", "discarded"
-        elif index in duplicate_set:
-            status, state_class = "Duplicate", "duplicate"
-        elif index in highlighted_set:
-            status, state_class = "In focus", "focused"
-        else:
-            status, state_class = f"Row {index + 1}", ""
-        fields = "".join(
-            "<div class='visual-cell'><span>"
-            f"{html.escape(str(column))}</span><strong>"
-            f"{html.escape(_display_value(value))}</strong></div>"
-            for column, value in row.items()
-        )
-        cards.append(
-            f"<div class='visual-row {state_class}'>"
-            f"<div class='visual-row-title'>{html.escape(status)}</div>{fields}</div>"
-        )
-    st.markdown("".join(cards), unsafe_allow_html=True)
-
-
-def _render_scene(scene: AnimationScene, frame_index: int) -> None:
-    frame = scene.frames[frame_index]
-    st.markdown(
-        """
-        <style>
-        .visual-row { border: 1px solid #293548; border-radius: 9px; padding: 9px 12px;
-          margin: 6px 0; background: #111827; transition: all 240ms ease; }
-        .visual-row.focused { border-color: #38bdf8; background: #0c2b3c;
-          box-shadow: 0 0 0 1px #38bdf844; }
-        .visual-row.discarded { border-color: #f87171; background: #351c25; opacity: .8; }
-        .visual-row.duplicate { border-color: #fbbf24; background: #352d17; }
-        .visual-row-title { color: #a5b4c8; font-size: .75rem; margin-bottom: 5px; }
-        .visual-cell { display: inline-flex; flex-direction: column; min-width: 90px;
-          margin: 3px 12px 3px 0; vertical-align: top; }
-        .visual-cell span { color: #91a2b9; font-size: .7rem; }
-        .visual-cell strong { color: #f1f5f9; font-size: .87rem; overflow-wrap: anywhere; }
-        .visual-group { border-left: 3px solid #a78bfa; padding: 5px 10px;
-          margin: 7px 0; background: #191b32; border-radius: 4px; }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-    st.markdown(f"### {frame.phase}")
-    st.write(frame.explanation)
-    if frame.array_progress is not None:
-        progress = frame.array_progress
-        source_values = " ".join(
-            "<span style='display:inline-block;border:1px solid #475569;border-radius:20px;"
-            f"padding:4px 10px;margin:3px'>{html.escape(_display_value(value))}</span>"
-            for value in progress.input_values
-        ) or "<span>empty</span>"
-        result_values = " ".join(
-            "<span style='display:inline-block;border:1px solid "
-            f"{'#38bdf8' if index < progress.placed_count else '#475569'};"
-            "border-radius:20px;padding:4px 10px;margin:3px;"
-            f"background:{'#0c2b3c' if index < progress.placed_count else '#111827'}'>"
-            f"{html.escape(_display_value(value))}</span>"
-            for index, value in enumerate(progress.output_values)
-        ) or "<span>empty</span>"
-        st.markdown(
-            f"**Input · {html.escape(progress.source_label)}**<br>{source_values}"
-            f"<br><br><strong>Sorted output · {html.escape(progress.output_label)}</strong>"
-            f"<br>{result_values}",
-            unsafe_allow_html=True,
-        )
-    if frame.groups:
-        st.markdown(
-            "".join(
-                "<div class='visual-group'><strong>"
-                f"{html.escape(group.label)}</strong> · "
-                f"rows {', '.join(str(index + 1) for index in group.indices)}"
-                "</div>"
-                for group in frame.groups
-            ),
-            unsafe_allow_html=True,
-        )
-    has_right_dataframe = scene.operation == "join"
-    columns = st.columns(3 if has_right_dataframe else 2)
-    with columns[0]:
-        st.caption("Input DataFrame")
-        _row_cards(
-            scene.input_dataframe,
-            frame.input_indices,
-            highlighted=frame.highlighted_input,
-            discarded=frame.discarded_input,
-            duplicates=frame.duplicate_input,
-        )
-    with columns[1]:
-        st.caption("Output DataFrame")
-        _row_cards(
-            scene.output_dataframe,
-            frame.output_indices,
-            highlighted=frame.highlighted_output,
-        )
-    if has_right_dataframe:
-        with columns[2]:
-            st.caption("Right DataFrame")
-            _row_cards(
-                scene.right_dataframe,
-                frame.right_indices or tuple(range(len(scene.right_dataframe))),
-                highlighted=frame.right_indices,
-            )
-
-
-def _dataframe_change_summary(scene: AnimationScene) -> str:
-    input_columns = tuple(scene.input_dataframe[0]) if scene.input_dataframe else ()
-    output_columns = tuple(scene.output_dataframe[0]) if scene.output_dataframe else ()
-    additions = tuple(column for column in output_columns if column not in input_columns)
-    removals = tuple(column for column in input_columns if column not in output_columns)
-    summary = (
-        f"Rows: {len(scene.input_dataframe)} → {len(scene.output_dataframe)}. "
-        f"Columns before: {', '.join(input_columns) or 'none'}; "
-        f"after: {', '.join(output_columns) or 'none'}."
-    )
-    if additions:
-        summary += f" Added: {', '.join(additions)}."
-    if removals:
-        summary += f" Removed: {', '.join(removals)}."
-    if scene.operation == "filter":
-        summary += (
-            f" {len(scene.input_dataframe) - len(scene.output_dataframe)} input row(s) "
-            "were discarded."
-        )
-    elif scene.operation == "groupBy":
-        summary += " Rows remain intact; only their group membership is established."
-    elif scene.operation == "withColumn":
-        parameters = scene.parameters
-        column = parameters[0] if isinstance(parameters, (tuple, list)) else "the requested"
-        summary += f" Column '{column}' is added or replaced on each row."
-    return summary
-
-
-def _render_walkthrough(result: ExecutionResult, pipeline: Pipeline) -> None:
-    if not result.steps:
-        st.info("The parsed pipeline has no transformations.")
-        return
-    signature = hashlib.sha256(
-        json.dumps(result.history, sort_keys=True, default=str).encode("utf-8")
-    ).hexdigest()[:16]
+def _build_scenes(result: ExecutionResult, pipeline: Pipeline) -> list[AnimationScene]:
     scenes = []
     for index, step in enumerate(result.steps):
         parameters = step.parameters
@@ -251,8 +88,47 @@ def _render_walkthrough(result: ExecutionResult, pipeline: Pipeline) -> None:
             step.after,
             step.explanation,
         ))
+    return scenes
+
+
+def _render_walkthrough(result: ExecutionResult, pipeline: Pipeline) -> None:
+    if not result.steps:
+        st.info("The parsed pipeline has no transformations.")
+        return
+    signature = hashlib.sha256(
+        json.dumps(result.history, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:16]
+    scenes = _build_scenes(result, pipeline)
 
     _render_player(scenes, pipeline.operations, signature)
+
+
+def _update_player(action: str, signature: str, frame_counts: tuple[int, ...]) -> None:
+    state = st.session_state.get("visual_player")
+    if not isinstance(state, dict) or state.get("signature") != signature:
+        return
+    scene_index = state["scene"]
+    if action == "previous":
+        if state["frame"] > 0:
+            state["frame"] -= 1
+        elif scene_index > 0:
+            state["scene"] -= 1
+            state["frame"] = frame_counts[state["scene"]] - 1
+        state["playing"] = False
+    elif action == "next":
+        if state["frame"] + 1 < frame_counts[scene_index]:
+            state["frame"] += 1
+        elif scene_index + 1 < len(frame_counts):
+            state["scene"] += 1
+            state["frame"] = 0
+        state["playing"] = False
+    elif action == "toggle":
+        state["playing"] = not state["playing"]
+        state["last_advance"] = time.monotonic()
+    elif action == "replay":
+        state.update(scene=0, frame=0, playing=True, last_advance=time.monotonic())
+    else:
+        raise ValueError(f"Unknown animation player action: {action}")
 
 
 @st.fragment(run_every=0.2)
@@ -274,24 +150,37 @@ def _render_player(
     scene_index = state["scene"]
     scene = scenes[scene_index]
     state["frame"] = min(max(state["frame"], 0), len(scene.frames) - 1)
+    at_start = scene_index == 0 and state["frame"] == 0
+    at_end = scene_index == len(scenes) - 1 and state["frame"] == len(scene.frames) - 1
+    frame_counts = tuple(len(item.frames) for item in scenes)
 
     controls = st.columns([1, 1, 1, 1, 1, 1.3])
-    if controls[0].button("← Previous", disabled=scene_index == 0, use_container_width=True):
-        state["scene"] -= 1
-        state["frame"] = 0
-        state["playing"] = False
-    if controls[1].button(
+    controls[0].button(
+        "← Previous",
+        disabled=at_start,
+        use_container_width=True,
+        on_click=_update_player,
+        args=("previous", signature, frame_counts),
+    )
+    controls[1].button(
         "⏸ Pause" if state["playing"] else "▶ Play",
         use_container_width=True,
-    ):
-        state["playing"] = not state["playing"]
-        state["last_advance"] = time.monotonic()
-    if controls[2].button("Next →", disabled=scene_index == len(scenes) - 1, use_container_width=True):
-        state["scene"] += 1
-        state["frame"] = 0
-        state["playing"] = False
-    if controls[3].button("↺ Replay", use_container_width=True):
-        state.update(scene=0, frame=0, playing=True, last_advance=time.monotonic())
+        on_click=_update_player,
+        args=("toggle", signature, frame_counts),
+    )
+    controls[2].button(
+        "Next →",
+        disabled=at_end,
+        use_container_width=True,
+        on_click=_update_player,
+        args=("next", signature, frame_counts),
+    )
+    controls[3].button(
+        "↺ Replay",
+        use_container_width=True,
+        on_click=_update_player,
+        args=("replay", signature, frame_counts),
+    )
     speed = controls[4].selectbox(
         "Speed",
         options=(0.5, 1.0, 1.5, 2.0),
@@ -300,7 +189,10 @@ def _render_player(
         label_visibility="collapsed",
         key=f"visual_speed_{signature}",
     )
-    controls[5].caption(f"Step {state['scene'] + 1} / {len(scenes)}")
+    controls[5].caption(
+        f"Step {state['scene'] + 1} / {len(scenes)} · "
+        f"Frame {state['frame'] + 1} / {len(scenes[state['scene']].frames)}"
+    )
 
     if state["playing"] and time.monotonic() - state["last_advance"] >= 0.8 / speed:
         if state["frame"] + 1 < len(scene.frames):
@@ -324,7 +216,7 @@ def _render_player(
         st.caption("Why it is used")
         st.write(purpose_for(scene.operation))
         st.caption("What changes in the DataFrame")
-        st.write(_dataframe_change_summary(scene))
+        st.write(dataframe_change_summary(scene))
 
     overall_progress = (
         scene_index + (frame_index + 1) / len(scene.frames)
@@ -336,7 +228,7 @@ def _render_player(
             f"Scene frame {frame_index + 1} of {len(scene.frames)}"
         ),
     )
-    _render_scene(scene, frame_index)
+    render_scene(scene, frame_index)
     st.session_state.visual_player = state
 
 

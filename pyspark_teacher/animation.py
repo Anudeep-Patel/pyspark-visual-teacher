@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
-from .engine import _sort_rows
+from .engine import _compare_structs, _sort_rows
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,18 @@ class ArrayProgress:
     input_values: tuple[Any, ...]
     output_values: tuple[Any, ...]
     placed_count: int
+    mode: str = "sort"
+
+
+@dataclass(frozen=True)
+class StructProgress:
+    columns: tuple[str, ...]
+    candidate_values: tuple[Any, ...]
+    best_values: tuple[Any, ...] | None
+    comparison: int | None
+    selected_values: tuple[Any, ...]
+    candidate_index: int
+    selected_index: int
 
 
 @dataclass(frozen=True)
@@ -38,6 +50,8 @@ class AnimationFrame:
     highlighted_output: tuple[int, ...] = ()
     groups: tuple[RowGroup, ...] = ()
     array_progress: ArrayProgress | None = None
+    generated_output: tuple[int, ...] = ()
+    struct_progress: StructProgress | None = None
 
 
 @dataclass(frozen=True)
@@ -203,17 +217,24 @@ def _group_by_frames(
     frames = [
         _basic_frame("Ready", f"Rows will be grouped by {', '.join(columns)}.", inputs, outputs)
     ]
-    for end in range(1, len(inputs) + 1):
-        row_index = end - 1
-        label = _group_label(columns, inputs[row_index])
+    memberships: dict[str, list[int]] = {}
+    labels: dict[str, str] = {}
+    for row_index, row in enumerate(inputs):
+        key = _key(tuple(row.get(column) for column in columns))
+        memberships.setdefault(key, []).append(row_index)
+        labels[key] = _group_label(columns, row)
+        visible_groups = tuple(
+            RowGroup(labels[group_key], tuple(indices))
+            for group_key, indices in memberships.items()
+        )
         frames.append(_basic_frame(
             "Grouping rows",
-            "Rows with the same key are placed in the same group; no values are calculated yet.",
+            "This row joins its matching group. Rows with identical keys accumulate together; no values are calculated yet.",
             inputs,
             outputs,
             input_indices=(row_index,),
             highlighted_input=(row_index,),
-            groups=(RowGroup(label, (row_index,)),),
+            groups=visible_groups,
         ))
     return frames
 
@@ -248,68 +269,170 @@ def _aggregate_frames(
             column_names = tuple(_field(aggregate, "columns", ()))
             column = column_names[0] if column_names else "*"
             detail = f"{function}({column}) produces '{alias}' for {label}."
-            duplicate_indices: tuple[int, ...] = ()
-            phase = "Combining values"
+            generated_output = matching_outputs
+            group_view = (RowGroup(label, input_indices),)
             if function in {"collect_set", "collect_list"} and column != "*":
                 seen: set[str] = set()
-                duplicates: list[int] = []
+                collected: list[Any] = []
+                source_values: list[Any] = []
                 for index in input_indices:
                     value = inputs[index].get(column)
                     if value is None:
                         continue
+                    source_values.append(value)
                     value_key = _key(value)
-                    if value_key in seen:
-                        duplicates.append(index)
+                    duplicate = value_key in seen
                     seen.add(value_key)
-                duplicate_indices = tuple(duplicates)
-                if function == "collect_set":
-                    phase = "Removing duplicates"
-                    detail = f"Repeated non-null '{column}' values are excluded from this group's set."
-                else:
-                    phase = "Collecting values"
-                    detail = f"Every non-null '{column}' value is kept, including duplicates."
+                    if not duplicate or function == "collect_list":
+                        collected.append(value)
+                    if function == "collect_set":
+                        phase = "Duplicate removed" if duplicate else "Collecting values"
+                        note = (
+                            f"'{value}' is already in this set, so this occurrence is excluded."
+                            if duplicate
+                            else f"Add '{value}' to the set for {label}."
+                        )
+                    else:
+                        phase = "Duplicate retained" if duplicate else "Collecting values"
+                        note = (
+                            f"Add this repeated '{value}' value to the list; collect_list keeps duplicates."
+                            if duplicate
+                            else f"Add '{value}' to the list for {label}."
+                        )
+                    frames.append(_basic_frame(
+                        phase,
+                        note,
+                        inputs,
+                        outputs,
+                        input_indices=(index,),
+                        output_indices=(),
+                        highlighted_input=(index,),
+                        duplicate_input=(index,) if duplicate else (),
+                        groups=group_view,
+                        array_progress=ArrayProgress(
+                            column, alias, tuple(source_values), tuple(collected),
+                            len(collected), "collect",
+                        ),
+                    ))
+                if _field(aggregate, "sort_array", False) and matching_outputs:
+                    output_index = matching_outputs[0]
+                    result_values = outputs[output_index].get(alias)
+                    if isinstance(result_values, list):
+                        for placed_count in range(1, len(result_values) + 1):
+                            frames.append(_basic_frame(
+                                "Sorting array elements",
+                                f"Output position {placed_count} is taken from the actual sorted result.",
+                                inputs,
+                                outputs,
+                                input_indices=input_indices,
+                                output_indices=(output_index,),
+                                highlighted_input=input_indices,
+                                highlighted_output=(output_index,),
+                                generated_output=(output_index,),
+                                groups=group_view,
+                                array_progress=ArrayProgress(
+                                    column, alias, tuple(collected), tuple(result_values),
+                                    placed_count, "sort",
+                                ),
+                            ))
+                frames.append(_basic_frame(
+                    "Collected array",
+                    f"The actual {function} result for {label} is shown in the generated output row.",
+                    inputs,
+                    outputs,
+                    input_indices=input_indices,
+                    output_indices=matching_outputs,
+                    highlighted_input=input_indices,
+                    highlighted_output=matching_outputs,
+                    generated_output=generated_output,
+                    groups=group_view,
+                    array_progress=ArrayProgress(
+                        column, alias, tuple(source_values),
+                        tuple(outputs[matching_outputs[0]].get(alias, ()))
+                        if matching_outputs and isinstance(outputs[matching_outputs[0]].get(alias), list)
+                        else tuple(collected),
+                        len(outputs[matching_outputs[0]].get(alias, ()))
+                        if matching_outputs and isinstance(outputs[matching_outputs[0]].get(alias), list)
+                        else len(collected),
+                        "sort" if _field(aggregate, "sort_array", False) else "collect",
+                    ),
+                ))
+                continue
+
+            if function == "max_struct" and matching_outputs and input_indices:
+                best_index: int | None = None
+                best_values: tuple[Any, ...] | None = None
+                for candidate_index in input_indices:
+                    candidate = tuple(inputs[candidate_index].get(name) for name in column_names)
+                    comparison = (
+                        _compare_structs(candidate, best_values)
+                        if best_values is not None else None
+                    )
+                    previous_best = best_values
+                    if best_values is None or comparison > 0:
+                        best_values = candidate
+                        best_index = candidate_index
+                    output_index = matching_outputs[0]
+                    frames.append(_basic_frame(
+                        "Comparing structs",
+                        (
+                            "This is the first struct in the group and becomes the current maximum."
+                            if comparison is None
+                            else "Structs are compared field by field from left to right; null sorts below non-null."
+                        ),
+                        inputs,
+                        outputs,
+                        input_indices=(candidate_index,),
+                        output_indices=(),
+                        highlighted_input=(candidate_index,),
+                        groups=group_view,
+                        struct_progress=StructProgress(
+                            column_names, candidate, previous_best,
+                            comparison=comparison,
+                            selected_values=best_values or (),
+                            candidate_index=candidate_index,
+                            selected_index=best_index if best_index is not None else candidate_index,
+                        ),
+                    ))
+                output_index = matching_outputs[0]
+                result_struct = outputs[output_index].get(alias)
+                selected_values = tuple(
+                    result_struct.get(name) for name in column_names
+                ) if isinstance(result_struct, dict) else (best_values or ())
+                frames.append(_basic_frame(
+                    "Selected maximum struct",
+                    f"The lexicographically greatest struct for {label} is in the actual output.",
+                    inputs,
+                    outputs,
+                    input_indices=(best_index,) if best_index is not None else input_indices,
+                    output_indices=(output_index,),
+                    highlighted_input=(best_index,) if best_index is not None else (),
+                    highlighted_output=(output_index,),
+                    generated_output=(output_index,),
+                    groups=group_view,
+                    struct_progress=StructProgress(
+                        column_names, selected_values, best_values, 0,
+                        selected_values,
+                        best_index if best_index is not None else input_indices[0],
+                        best_index if best_index is not None else input_indices[0],
+                    ),
+                ))
+                continue
+
             if _field(aggregate, "sort_array", False):
                 detail += " The resulting array is sorted in the output."
-            base_frame = _basic_frame(
-                phase,
+            frames.append(_basic_frame(
+                "Combining values",
                 detail,
                 inputs,
                 outputs,
                 input_indices=input_indices,
                 output_indices=matching_outputs,
                 highlighted_input=input_indices,
-                duplicate_input=duplicate_indices,
                 highlighted_output=matching_outputs,
-                groups=(RowGroup(label, input_indices),),
-            )
-            frames.append(base_frame)
-            if _field(aggregate, "sort_array", False) and column != "*" and matching_outputs:
-                output_index = matching_outputs[0]
-                result_values = outputs[output_index].get(alias)
-                source_values = tuple(
-                    inputs[index].get(column)
-                    for index in input_indices
-                    if inputs[index].get(column) is not None
-                )
-                if isinstance(result_values, list):
-                    source_values = tuple(source_values)
-                    result_values = tuple(result_values)
-                    for placed_count in range(1, len(result_values) + 1):
-                        frames.append(_basic_frame(
-                            "Sorting array elements",
-                            f"Output position {placed_count} contains a value from the actual sorted result.",
-                            inputs,
-                            outputs,
-                            input_indices=input_indices,
-                            output_indices=(output_index,),
-                            highlighted_input=input_indices,
-                            duplicate_input=duplicate_indices,
-                            highlighted_output=(output_index,),
-                            groups=(RowGroup(label, input_indices),),
-                            array_progress=ArrayProgress(
-                                column, alias, source_values, tuple(result_values), placed_count
-                            ),
-                        ))
+                generated_output=generated_output,
+                groups=group_view,
+            ))
     return frames
 
 

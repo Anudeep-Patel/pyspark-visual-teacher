@@ -17,9 +17,12 @@ Paste a PySpark DataFrame chain into the sidebar, then optionally upload an
 input CSV, a second CSV for a join, and an expected output CSV. Without an input
 file, the app uses a built-in example. The interactive walkthrough animates
 history-backed scenes for each operation, with Play/Pause, Previous/Next,
-Replay, playback speed, scene progress, highlighted source code, and an
-operation explanation. The structured history can be downloaded as JSON, and
-the final output can be downloaded as CSV.
+Replay, playback speed, frame progress, highlighted source code, and an
+operation explanation. Previous/Next step through individual frames and cross
+transformation boundaries. Grouped rows accumulate by key; collection,
+duplicate-removal, struct comparison, and array-sort scenes use values from the
+engine's actual before/after DataFrames. The structured history can be
+downloaded as JSON, and the final output can be downloaded as CSV.
 
 ## Supported subset
 
