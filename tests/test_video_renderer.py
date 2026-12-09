@@ -1,3 +1,4 @@
+import math
 import subprocess
 import tempfile
 import unittest
@@ -6,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import imageio_ffmpeg
-from PIL import Image, ImageChops, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 from streamlit.testing.v1 import AppTest
 
 from app import (
@@ -30,15 +31,20 @@ from pyspark_teacher.video_renderer import (
     _code_tokens,
     _format_srt_timestamp,
     _iter_transition_frames,
+    _mux_narration_audio,
     _draw_subtitle,
+    _font,
     _render_summary_frame,
     _render_title_frame,
     _subtitle_cues,
     _subtitle_font_size,
     _subtitle_pieces,
+    _wrapped_code_rows,
+    animation_frame_repeat_counts,
     _visible_columns,
     _visible_row_indices,
     measure_audio_duration,
+    render_animation_frame,
     render_video,
 )
 
@@ -127,11 +133,17 @@ class VideoRendererTests(unittest.TestCase):
 
         semantic_frame_count = sum(len(scene.frames) for scene in scenes)
         self.assertEqual(rendered.animation_frames, semantic_frame_count)
-        expected_transitions = (len(scenes) + 1) * self.config.transition_frame_count
+        expected_transitions = len(scenes) * self.config.transition_frame_count
         self.assertEqual(rendered.transition_frames, expected_transitions)
+        expected_animation_repeats = sum(
+            sum(animation_frame_repeat_counts(scene, self.config))
+            for scene in scenes
+        )
         self.assertEqual(
             rendered.encoded_frames,
-            semantic_frame_count * 6 + 12 + expected_transitions,
+            expected_animation_repeats
+            + 2 * self.config.repeated_frames
+            + expected_transitions,
         )
         self.assertEqual(rendered.duration_seconds, rendered.encoded_frames / VIDEO_FPS)
         self.assertEqual(progress[0], (self.config.repeated_frames, rendered.encoded_frames))
@@ -185,9 +197,37 @@ class VideoRendererTests(unittest.TestCase):
             config=self.config,
         )
         self.assertEqual(rendered.animation_frames, len(scenes[0].frames))
-        self.assertEqual(rendered.transition_frames, 2 * self.config.transition_frame_count)
+        self.assertEqual(rendered.transition_frames, self.config.transition_frame_count)
         self.assertGreater(self.output_path.stat().st_size, 0)
         self.assertTrue(rendered.subtitle_path.exists())
+
+    def test_intro_to_first_step_uses_a_hard_cut(self):
+        code = 'result = df.filter("score > 0")'
+        _, _, scenes = self._render_pipeline(code, [{"score": 1}])
+        rendered = render_video(
+            scenes,
+            self.output_path,
+            title="Filter lesson",
+            source_code=code,
+            config=self.config,
+        )
+        decoded = imageio_ffmpeg.read_frames(str(self.output_path), pix_fmt="rgb24")
+        next(decoded)
+        frames = [next(decoded) for _ in range(rendered.encoded_frames)]
+        decoded.close()
+        first_step = render_animation_frame(
+            scenes,
+            0,
+            0,
+            title="Filter lesson",
+            source_code=code,
+            resolution=self.config.resolution,
+        )
+        difference = ImageChops.difference(
+            Image.frombytes("RGB", self.config.resolution, frames[self.config.repeated_frames]),
+            first_step,
+        )
+        self.assertLess(sum(ImageStat.Stat(difference).mean) / 3, 8)
 
     def test_subtitle_font_scales_and_burned_caption_uses_bottom_safe_area(self):
         sizes = {
@@ -329,8 +369,10 @@ class VideoRendererTests(unittest.TestCase):
         self.assertTrue(
             all(len(block.splitlines()[2:]) <= 2 for block in blocks)
         )
-        first_scene_start = self.config.repeated_frames + self.config.transition_frame_count
-        first_scene_end = first_scene_start + len(scenes[0].frames) * self.config.repeated_frames
+        first_scene_start = self.config.repeated_frames
+        first_scene_end = first_scene_start + sum(
+            animation_frame_repeat_counts(scenes[0], self.config)
+        )
         first_scene_cues = [
             cue
             for cue in _subtitle_cues(scenes, (), self.config)
@@ -344,9 +386,75 @@ class VideoRendererTests(unittest.TestCase):
             )
         )
 
+    def test_multiple_narration_segments_have_matching_timed_subtitle_cues(self):
+        code = 'result = df.filter("score > 0")'
+        _, _, scenes = self._render_pipeline(
+            code,
+            [{"score": 1}, {"score": -1}],
+        )
+        scene = scenes[0]
+        durations = {0: 0.6, 1: 1.2}
+        repeats = animation_frame_repeat_counts(
+            scene,
+            self.config,
+            audio_duration_by_frame=durations,
+        )
+        frame_starts = []
+        cursor = 0
+        for repeat_count in repeats:
+            frame_starts.append(cursor / VIDEO_FPS)
+            cursor += repeat_count
+        segments = (
+            NarrationSegment(
+                text="Check each row.",
+                expected_duration_seconds=durations[0],
+                captions=(),
+                start_offset_seconds=frame_starts[0],
+            ),
+            NarrationSegment(
+                text="Keep rows that pass.",
+                expected_duration_seconds=durations[1],
+                captions=(),
+                start_offset_seconds=frame_starts[1],
+            ),
+        )
+        timeline = build_narration_timeline(
+            ("scene-0-filter",),
+            (sum(repeats) / VIDEO_FPS,),
+            {"scene-0-filter": segments},
+            transition_duration_seconds=0,
+        )
+        cues = {
+            cue.text: cue
+            for cue in _subtitle_cues(scenes, (), self.config, timeline)
+            if cue.text in {segment.text for segment in segments}
+        }
+        self.assertEqual(set(cues), {segment.text for segment in segments})
+        for segment in segments:
+            cue = cues[segment.text]
+            expected_start = self.config.repeated_frames + round(
+                segment.start_offset_seconds * VIDEO_FPS
+            )
+            expected_end = self.config.repeated_frames + math.ceil(
+                (segment.start_offset_seconds + segment.expected_duration_seconds)
+                * VIDEO_FPS
+                - 1e-9
+            )
+            self.assertEqual(cue.start_frame, expected_start)
+            self.assertEqual(cue.end_frame, expected_end)
+
     def test_narration_audio_is_synchronized_and_preserved_in_all_subtitle_modes(self):
         code = 'result = df.filter("score > 0")'
-        _, _, scenes = self._render_pipeline(code, [{"score": 1}])
+        _, _, scenes = self._render_pipeline(code, [{"score": 1}, {"score": 2}])
+        scenes = [
+            replace(
+                scenes[0],
+                frames=tuple(
+                    replace(frame, explanation="Brief.")
+                    for frame in scenes[0].frames
+                ),
+            )
+        ]
         audio_path = Path(self.temporary_directory.name) / "speech.wav"
         subprocess.run(
             [
@@ -365,7 +473,16 @@ class VideoRendererTests(unittest.TestCase):
         )
         audio_duration = measure_audio_duration(audio_path)
         self.assertAlmostEqual(audio_duration, 1, delta=0.01)
-        animation_duration = len(scenes[0].frames) * self.config.repeated_frames / VIDEO_FPS
+        repeats_with_audio = animation_frame_repeat_counts(
+            scenes[0],
+            self.config,
+            audio_duration_by_frame={0: audio_duration},
+        )
+        self.assertGreaterEqual(
+            repeats_with_audio[0],
+            math.ceil(audio_duration * VIDEO_FPS - 1e-9),
+        )
+        animation_duration = sum(repeats_with_audio) / VIDEO_FPS
         segment = NarrationSegment(
             text="The rows are grouped.",
             expected_duration_seconds=audio_duration,
@@ -378,13 +495,28 @@ class VideoRendererTests(unittest.TestCase):
             {"scene-0-filter": (segment,)},
             transition_duration_seconds=0,
         )
-        hold_frames = round(
-            (timeline.scenes[0].duration_seconds - animation_duration) * VIDEO_FPS
+        narration_cue = next(
+            cue
+            for cue in _subtitle_cues(scenes, (), self.config, timeline)
+            if cue.text == segment.text
+        )
+        expected_start = self.config.repeated_frames + round(
+            timeline.scenes[0].segments[0].start_offset_seconds * VIDEO_FPS
+        )
+        self.assertEqual(narration_cue.start_frame, expected_start)
+        self.assertEqual(
+            narration_cue.end_frame - narration_cue.start_frame,
+            math.ceil(audio_duration * VIDEO_FPS - 1e-9),
+        )
+        frame_repeats = animation_frame_repeat_counts(
+            scenes[0],
+            self.config,
+            timeline.scenes[0],
         )
         expected_encoded_frames = (
-            (len(scenes[0].frames) + 2) * self.config.repeated_frames
-            + 2 * self.config.transition_frame_count
-            + hold_frames
+            sum(frame_repeats)
+            + 2 * self.config.repeated_frames
+            + self.config.transition_frame_count
         )
 
         outputs = {}
@@ -466,19 +598,153 @@ class VideoRendererTests(unittest.TestCase):
         next(decoded)
         frames = [next(decoded) for _ in range(expected_encoded_frames)]
         decoded.close()
+        intro_end = self.config.repeated_frames
         held_frame_difference = ImageChops.difference(
-            Image.frombytes("RGB", self.config.resolution, frames[23]),
+            Image.frombytes("RGB", self.config.resolution, frames[intro_end]),
             Image.frombytes(
                 "RGB",
                 self.config.resolution,
-                frames[23 + hold_frames],
+                frames[intro_end + frame_repeats[0] - 1],
             ),
         )
         self.assertLess(sum(ImageStat.Stat(held_frame_difference).mean) / 3, 2)
+        next_frame_difference = ImageChops.difference(
+            Image.frombytes(
+                "RGB",
+                self.config.resolution,
+                frames[intro_end + frame_repeats[0] - 1],
+            ),
+            Image.frombytes(
+                "RGB",
+                self.config.resolution,
+                frames[intro_end + frame_repeats[0]],
+            ),
+        )
+        self.assertGreater(sum(ImageStat.Stat(next_frame_difference).mean) / 3, 1)
         self.assertEqual(
             list(Path(self.temporary_directory.name).glob(".*.audio.mp4")),
             [],
         )
+
+    def test_frame_reading_time_scales_with_text_and_speech(self):
+        short_scene = build_scene(
+            ({"score": 1},),
+            "filter",
+            (),
+            ({"score": 1},),
+            "A short explanation.",
+        )
+        short_scene = replace(
+            short_scene,
+            frames=(replace(short_scene.frames[0], explanation="Keep it."),),
+        )
+        long_text = " ".join(
+            ["Explain"] + ["this transformation carefully"] * 8
+        )
+        long_scene = replace(
+            short_scene,
+            frames=(replace(short_scene.frames[0], explanation=long_text),),
+        )
+        short_repeats = animation_frame_repeat_counts(short_scene, self.config)
+        long_repeats = animation_frame_repeat_counts(long_scene, self.config)
+        self.assertLessEqual(short_repeats[0] / VIDEO_FPS, 2)
+        self.assertGreater(long_repeats[0], short_repeats[0])
+
+        long_scene_context = replace(short_scene, explanation=long_text)
+        context_repeats = animation_frame_repeat_counts(
+            long_scene_context,
+            self.config,
+        )
+        self.assertGreater(context_repeats[0], short_repeats[0])
+
+        speech_repeats = animation_frame_repeat_counts(
+            short_scene,
+            self.config,
+            audio_duration_by_frame={0: 2},
+        )
+        self.assertGreaterEqual(speech_repeats[0], 2 * VIDEO_FPS)
+
+    def test_hard_cut_intro_audio_offset_excludes_scene_transition(self):
+        config = replace(self.config, frame_duration=0.25, transition_duration=0.5)
+        with tempfile.TemporaryDirectory() as directory:
+            video_path = Path(directory) / "video.mp4"
+            audio_path = Path(directory) / "speech.mp3"
+            video_path.write_bytes(b"video")
+            audio_path.write_bytes(b"audio")
+            segment = NarrationSegment(
+                text="This is the spoken explanation.",
+                expected_duration_seconds=1,
+                captions=(),
+                audio_file=audio_path,
+            )
+            timeline = build_narration_timeline(
+                ("scene-0",),
+                (1,),
+                {"scene-0": (segment,)},
+                transition_duration_seconds=0,
+            )
+            commands = []
+
+            def fake_run(command, **kwargs):
+                commands.append(command)
+                Path(command[-1]).write_bytes(b"muxed")
+
+            with (
+                patch("pyspark_teacher.video_renderer.imageio_ffmpeg.get_ffmpeg_exe", return_value="ffmpeg"),
+                patch("pyspark_teacher.video_renderer.subprocess.run", side_effect=fake_run),
+            ):
+                _mux_narration_audio(video_path, timeline, config, 2)
+
+            filter_complex = commands[0][commands[0].index("-filter_complex") + 1]
+            expected_delay_ms = round(config.repeated_frames * 1000 / VIDEO_FPS)
+            self.assertIn(f"adelay=delays={expected_delay_ms}", filter_complex)
+            self.assertNotIn(
+                f"adelay=delays={expected_delay_ms + config.transition_frame_count * 1000 // VIDEO_FPS}",
+                filter_complex,
+            )
+
+    def test_subtitles_track_first_second_and_third_array_positions(self):
+        code = 'result = df.select(F.array_sort("items").alias("items"))'
+        _, _, scenes = self._render_pipeline(
+            code,
+            [{"items": ["third", "first", "second"]}],
+        )
+        subtitle_config = replace(self.config, resolution=(1280, 720))
+        sorting_cues = [
+            cue.text
+            for cue in _subtitle_cues(scenes, (), subtitle_config)
+            if "Output position" in cue.text
+        ]
+        self.assertEqual(
+            sorting_cues,
+            [
+                "select · Sorting array elements: "
+                "Output position 1 contains a value from the actual sorted result.",
+                "select · Sorting array elements: "
+                "Output position 2 contains a value from the actual sorted result.",
+                "select · Sorting array elements: "
+                "Output position 3 contains a value from the actual sorted result.",
+            ],
+        )
+
+    def test_long_active_code_line_wraps_without_dropping_alias(self):
+        code = 'F.max(F.struct("score", "item")).alias("top_item")'
+        prefix = "04  "
+        tokens = [
+            (start + len(prefix), end + len(prefix), color)
+            for start, end, color in _code_tokens(code)[0]
+        ]
+        image = Image.new("RGB", (200, 80))
+        rows = _wrapped_code_rows(
+            ImageDraw.Draw(image),
+            prefix + code,
+            _font(15, mono=True),
+            100,
+            tokens,
+        )
+        self.assertGreater(len(rows), 1)
+        self.assertEqual("".join(row for row, _ in rows), prefix + code)
+        self.assertTrue(any("top_item" in row for row, _ in rows))
 
     def test_download_button_receives_mp4_bytes_and_mime_type(self):
         payload = b"\x00\x00\x00\x18ftypisom"

@@ -18,7 +18,7 @@ import imageio_ffmpeg
 from PIL import Image, ImageDraw, ImageFont
 
 from .animation import AnimationScene
-from .narration import NarrationTimeline
+from .narration import NarratedScene, NarrationTimeline
 
 
 VIDEO_FPS = 24
@@ -231,6 +231,29 @@ def _draw_code_line(
         draw.text((x, y), text, font=font, fill=base_color)
 
 
+def _wrapped_code_rows(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.ImageFont,
+    max_width: int,
+    tokens: list[tuple[int, int, str]],
+) -> list[tuple[str, list[tuple[int, int, str]]]]:
+    rows = []
+    start = 0
+    while start < len(text):
+        end = start + 1
+        while end < len(text) and draw.textlength(text[start:end + 1], font=font) <= max_width:
+            end += 1
+        row_tokens = [
+            (max(token_start - start, 0), min(token_end - start, end - start), color)
+            for token_start, token_end, color in tokens
+            if token_start < end and token_end > start
+        ]
+        rows.append((text[start:end], row_tokens))
+        start = end
+    return rows or [("", [])]
+
+
 def _draw_code(
     draw: ImageDraw.ImageDraw,
     box: tuple[int, int, int, int],
@@ -244,12 +267,31 @@ def _draw_code(
     lines = source_code.splitlines() or [operation]
     code_tokens = _code_tokens(source_code)
     active = _operation_line(lines, operation)
-    available_lines = max(1, int((box[3] - box[1] - round(58 * scale)) / (22 * scale)))
-    start = min(max(active - available_lines // 2, 0), max(0, len(lines) - available_lines))
-    end = min(start + available_lines, len(lines))
-    y = box[1] + round(47 * scale)
+    available_rows = max(1, int((box[3] - box[1] - round(58 * scale)) / (22 * scale)))
     line_height = max(11, round(22 * scale))
-    for index in range(start, end):
+    max_width = box[2] - box[0] - round(40 * scale)
+    display_rows = []
+    active_start = 0
+    active_end = 0
+    for index, source_line in enumerate(lines):
+        prefix = f"{index + 1:02}  "
+        text = prefix + source_line
+        tokens = [
+            (start + len(prefix), end + len(prefix), color)
+            for start, end, color in code_tokens.get(index, ())
+        ]
+        wrapped = _wrapped_code_rows(draw, text, code_font, max_width, tokens)
+        if index == active:
+            active_start = len(display_rows)
+            active_end = active_start + len(wrapped)
+        display_rows.extend((index, row, row_tokens) for row, row_tokens in wrapped)
+    start = min(
+        max(active_start - max(0, available_rows - (active_end - active_start)) // 2, 0),
+        max(0, len(display_rows) - available_rows),
+    )
+    end = min(max(start + available_rows, active_end), len(display_rows))
+    y = box[1] + round(47 * scale)
+    for index, line, line_tokens in display_rows[start:end]:
         if index == active:
             draw.rounded_rectangle(
                 (box[0] + 10, y - 2, box[2] - 10, y + line_height - 1),
@@ -261,16 +303,6 @@ def _draw_code(
                 radius=2,
                 fill="#38bdf8",
             )
-        line = f"{index + 1:02}  {lines[index]}"
-        max_width = box[2] - box[0] - round(40 * scale)
-        if draw.textlength(line, font=code_font) > max_width:
-            line = _fit_text(draw, line, code_font, max_width)
-            line_tokens = []
-        else:
-            line_tokens = [
-                (start + 4, end + 4, color)
-                for start, end, color in code_tokens.get(index, ())
-            ]
         _draw_code_line(
             draw,
             (box[0] + 18, y),
@@ -281,10 +313,11 @@ def _draw_code(
             _TEXT if index == active else "#cbd5e1",
         )
         y += line_height
-    if len(lines) > available_lines:
+    if len(display_rows) > available_rows:
         draw.text(
             (box[0] + 18, box[3] - round(25 * scale)),
-            f"Showing lines {start + 1}–{end} of {len(lines)}",
+            f"Showing code lines {display_rows[start][0] + 1}–"
+            f"{display_rows[end - 1][0] + 1} of {len(lines)}",
             font=_font(max(8, round(12 * scale))),
             fill=_MUTED,
         )
@@ -787,13 +820,19 @@ def _subtitle_cues(
         config.repeated_frames,
         "Interactive PySpark visual lesson",
     )
-    cursor = config.repeated_frames + config.transition_frame_count
+    cursor = config.repeated_frames
     hold_frames = _narration_hold_frames(scenes, config, narration_timeline)
     for scene_index, scene in enumerate(scenes):
+        frame_repeats = animation_frame_repeat_counts(
+            scene,
+            config,
+            narration_timeline.scenes[scene_index]
+            if narration_timeline is not None
+            else None,
+        )
         run_start = cursor
         run_end = cursor
         previous_caption: str | None = None
-        previous_phase: str | None = None
 
         def emit_caption(caption: str, start: int, end: int) -> Iterator[_SubtitleCue]:
             pieces = _subtitle_pieces(caption, config)
@@ -803,26 +842,35 @@ def _subtitle_cues(
                 if piece_end > piece_start:
                     yield _SubtitleCue(piece_start, piece_end, piece)
 
-        for frame in scene.frames:
-            caption = _subtitle_text(
-                f"{scene.operation} · {frame.phase}: {frame.explanation}"
-            )
-            frame_end = cursor + config.repeated_frames
-            if previous_caption is None:
-                previous_caption = caption
-                previous_phase = frame.phase
-                run_start = cursor
-            elif frame.phase != previous_phase:
-                yield from emit_caption(previous_caption, run_start, cursor)
-                previous_caption = caption
-                previous_phase = frame.phase
-                run_start = cursor
+        if narration_timeline is not None:
+            for caption in narration_timeline.scenes[scene_index].caption_cues():
+                start = config.repeated_frames + round(caption.start_seconds * VIDEO_FPS)
+                end = config.repeated_frames + math.ceil(
+                    caption.end_seconds * VIDEO_FPS - 1e-9
+                )
+                yield from emit_caption(caption.text, start, end)
+
+        for frame_index, frame in enumerate(scene.frames):
+            frame_end = cursor + frame_repeats[frame_index]
+            if narration_timeline is None:
+                caption = _subtitle_text(
+                    f"{scene.operation} · {frame.phase}: {frame.explanation}"
+                )
+                if previous_caption is None:
+                    previous_caption = caption
+                    run_start = cursor
+                elif caption != previous_caption:
+                    yield from emit_caption(previous_caption, run_start, cursor)
+                    previous_caption = caption
+                    run_start = cursor
             cursor = frame_end
             run_end = cursor
-        if previous_caption is not None:
+        if narration_timeline is None and previous_caption is not None:
             run_end += hold_frames[scene_index]
             cursor += hold_frames[scene_index]
-        if previous_caption is not None:
+        elif narration_timeline is not None:
+            cursor += hold_frames[scene_index]
+        if narration_timeline is None and previous_caption is not None:
             yield from emit_caption(previous_caption, run_start, run_end)
         if scene_index + 1 < len(scenes):
             cursor += config.transition_frame_count
@@ -1053,6 +1101,59 @@ def measure_audio_duration(audio_path: str | Path) -> float:
     return sample_count / 8000
 
 
+def animation_frame_repeat_counts(
+    scene: AnimationScene,
+    config: VideoConfig,
+    narrated_scene: NarratedScene | None = None,
+    audio_duration_by_frame: dict[int, float] | None = None,
+) -> tuple[int, ...]:
+    """Return encoded display frames per semantic frame, including reading/speech time."""
+    repeats = []
+    elapsed_frames = 0
+    segments_by_start: dict[int, list[float]] = {}
+    if narrated_scene is not None:
+        for segment in narrated_scene.segments:
+            start_frame = round(segment.start_offset_seconds * VIDEO_FPS)
+            segments_by_start.setdefault(start_frame, []).append(
+                segment.expected_duration_seconds
+            )
+    previous_explanation = None
+    for frame_index, frame in enumerate(scene.frames):
+        visible_explanation = " ".join(
+            text
+            for text in (
+                scene.explanation if frame_index == 0 else "",
+                frame.explanation,
+            )
+            if text
+        )
+        words = (
+            len(visible_explanation.split())
+            if visible_explanation != previous_explanation
+            else 0
+        )
+        previous_explanation = visible_explanation
+        reading_seconds = words / (165 / 60)
+        audio_duration = (
+            audio_duration_by_frame.get(frame_index, 0)
+            if audio_duration_by_frame is not None
+            else max(segments_by_start.get(elapsed_frames, (0,)), default=0)
+        )
+        narration_enabled = narrated_scene is not None or audio_duration_by_frame is not None
+        display_seconds = (
+            max(config.frame_duration, audio_duration)
+            if narration_enabled
+            else max(config.frame_duration, reading_seconds)
+        )
+        repeat_count = max(
+            config.repeated_frames,
+            math.ceil(display_seconds * VIDEO_FPS / config.playback_speed - 1e-9),
+        )
+        repeats.append(repeat_count)
+        elapsed_frames += repeat_count
+    return tuple(repeats)
+
+
 def _narration_hold_frames(
     scenes: Sequence[AnimationScene],
     config: VideoConfig,
@@ -1066,7 +1167,12 @@ def _narration_hold_frames(
     for index, (scene, narrated_scene) in enumerate(
         zip(scenes, narration_timeline.scenes)
     ):
-        animation_duration = len(scene.frames) * config.repeated_frames / VIDEO_FPS
+        frame_repeats = animation_frame_repeat_counts(
+            scene,
+            config,
+            narrated_scene,
+        )
+        animation_duration = sum(frame_repeats) / VIDEO_FPS
         if not math.isclose(
             narrated_scene.animation_duration_seconds,
             animation_duration,
@@ -1087,10 +1193,7 @@ def _narration_hold_frames(
         hold_frames.append(
             max(
                 0,
-                math.ceil(
-                    (narrated_scene.duration_seconds - animation_duration) * VIDEO_FPS
-                    - 1e-9
-                ),
+                math.ceil((narrated_scene.duration_seconds - animation_duration) * VIDEO_FPS - 1e-9),
             )
         )
     return tuple(hold_frames)
@@ -1113,9 +1216,7 @@ def _mux_narration_audio(
         if segment.audio_file is None or not segment.audio_file.is_file():
             raise VideoRenderError("A narration segment is missing its generated audio file.")
 
-    intro_offset = (
-        config.repeated_frames + config.transition_frame_count
-    ) / VIDEO_FPS
+    intro_offset = config.repeated_frames / VIDEO_FPS
     scene_offsets = []
     timeline_cursor = 0.0
     for index, scene in enumerate(narration_timeline.scenes):
@@ -1257,10 +1358,21 @@ def render_video(
     )
 
     hold_frames = _narration_hold_frames(scenes, config, narration_timeline)
+    scene_frame_repeats = tuple(
+        animation_frame_repeat_counts(
+            scene,
+            config,
+            narration_timeline.scenes[scene_index]
+            if narration_timeline is not None
+            else None,
+        )
+        for scene_index, scene in enumerate(scenes)
+    )
     animation_frames = sum(len(scene.frames) for scene in scenes)
-    transition_frames = config.transition_frame_count * (len(scenes) + 1)
+    transition_frames = config.transition_frame_count * len(scenes)
     encoded_frames = (
-        (animation_frames + 2) * config.repeated_frames
+        sum(sum(repeats) for repeats in scene_frame_repeats)
+        + 2 * config.repeated_frames
         + transition_frames
         + sum(hold_frames)
     )
@@ -1331,7 +1443,7 @@ def render_video(
         previous_pixels = intro
         started_scene = False
         for scene_index, scene in enumerate(scenes):
-            for frame_index in range(len(scene.frames)):
+            for frame_index, repeat_count in enumerate(scene_frame_repeats[scene_index]):
                 pixels = render_animation_frame(
                     scenes,
                     scene_index,
@@ -1340,12 +1452,13 @@ def render_video(
                     source_code=source_code,
                     resolution=config.resolution,
                 ).tobytes()
-                if not started_scene:
-                    started_scene = True
+                if started_scene and frame_index == 0:
                     send_transition(previous_pixels, pixels)
-                elif frame_index == 0:
-                    send_transition(previous_pixels, pixels)
-                send_repeated(pixels)
+                for _ in range(repeat_count):
+                    send_frame(pixels)
+                if progress_callback is not None:
+                    progress_callback(completed_frames, encoded_frames)
+                started_scene = True
                 previous_pixels = pixels
             for _ in range(hold_frames[scene_index]):
                 send_frame(previous_pixels)

@@ -71,6 +71,12 @@ class NarrationSegment:
             raise ValueError("Narration explanation style cannot be empty.")
         if any(cue.end_seconds > self.expected_duration_seconds for cue in self.captions):
             raise ValueError("Caption timing must fit within its narration segment.")
+        if not self.captions:
+            object.__setattr__(
+                self,
+                "captions",
+                (CaptionCue(self.text, 0, self.expected_duration_seconds),),
+            )
         if self.audio_file is not None and not isinstance(self.audio_file, Path):
             raise TypeError("Narration audio_file must be a pathlib.Path or None.")
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import tempfile
 import time
 from dataclasses import replace
@@ -21,9 +22,11 @@ from pyspark_teacher.explanations import (
     ExplanationLanguage,
     ExplanationStyle,
     ExplanationTopic,
-    narration_segment_for_explanation,
+    generate_explanation,
+    generate_milestone_explanation,
 )
 from pyspark_teacher.narration import (
+    CaptionCue,
     NarrationSegment,
     NarrationTimeline,
     SpeechProviderError,
@@ -40,6 +43,7 @@ from pyspark_teacher.video_renderer import (
     VIDEO_FPS,
     VideoConfig,
     VideoRenderError,
+    animation_frame_repeat_counts,
     measure_audio_duration,
     render_video,
 )
@@ -132,60 +136,290 @@ def _render_walkthrough(result: ExecutionResult, pipeline: Pipeline) -> None:
     _render_player(scenes, pipeline.operations, signature)
 
 
-def _explanation_topic_for_scene(
+def _expression_kinds(expression: Any) -> set[str]:
+    if expression is None:
+        return set()
+    kind = getattr(expression, "kind", None)
+    kinds = {kind} if isinstance(kind, str) else set()
+    for argument in getattr(expression, "arguments", ()):
+        kinds.update(_expression_kinds(argument))
+    return kinds
+
+
+def _scene_expression_kinds(scene: AnimationScene) -> set[str]:
+    parameters = scene.parameters
+    if scene.operation == "withColumn" and isinstance(parameters, (tuple, list)):
+        expressions = parameters[1:2]
+    elif scene.operation == "select":
+        expressions = tuple(getattr(item, "expression", None) for item in parameters or ())
+    else:
+        expressions = ()
+    return set().union(*(_expression_kinds(item) for item in expressions)) if expressions else set()
+
+
+def _narration_milestones(
     scene: AnimationScene,
-) -> ExplanationTopic | None:
-    phases = {frame.phase for frame in scene.frames}
+    *,
+    windowed: bool,
+    array_sort: bool,
+    max_milestone_spacing_frames: int = 3,
+) -> tuple[tuple[int, tuple[str, ...]], ...]:
+    by_frame: dict[int, list[str]] = {}
+
+    def add(frame_index: int | None, milestone: str) -> None:
+        if frame_index is None:
+            return
+        milestones = by_frame.setdefault(frame_index, [])
+        if milestone not in milestones:
+            milestones.append(milestone)
+
+    def indices(phase: str) -> list[int]:
+        return [index for index, frame in enumerate(scene.frames) if frame.phase == phase]
+
+    def first(phase: str, milestone: str) -> None:
+        matches = indices(phase)
+        add(matches[0] if matches else None, milestone)
+
+    def last(phase: str, milestone: str) -> None:
+        matches = indices(phase)
+        add(matches[-1] if matches else None, milestone)
+
+    def sampled(phase: str, first_milestone: str, progress_prefix: str) -> None:
+        matches = indices(phase)
+        if not matches:
+            return
+        sample_indices = matches[::max(1, max_milestone_spacing_frames)]
+        if sample_indices[-1] != matches[-1]:
+            sample_indices.append(matches[-1])
+        progress_index = 0
+        for sample_index, frame_index in enumerate(sample_indices):
+            if sample_index == 0:
+                add(frame_index, first_milestone)
+            else:
+                progress_index += 1
+                add(frame_index, f"{progress_prefix}_{(progress_index - 1) % 2 + 1}")
+
+    if windowed:
+        first("Partitioning", "window_partition")
+        first("Partition and order", "window_order")
+        value_indices = [
+            index for index, frame in enumerate(scene.frames)
+            if frame.phase.endswith(" value")
+        ]
+        if value_indices:
+            sample_indices = value_indices[::max(1, max_milestone_spacing_frames)]
+            if sample_indices[-1] != value_indices[-1]:
+                sample_indices.append(value_indices[-1])
+            for sample_index, frame_index in enumerate(sample_indices):
+                add(
+                    frame_index,
+                    "window_value" if sample_index == 0
+                    else f"window_value_progress_{(sample_index - 1) % 2 + 1}",
+                )
+            add(value_indices[-1], "window_result")
+    elif scene.operation == "filter":
+        first("Ready", "filter_check")
+        sampled("Matches", "filter_keep", "filter_keep_progress")
+        sampled("Discarded", "filter_drop", "filter_drop_progress")
+        add(len(scene.frames) - 1, "result")
+    elif scene.operation == "groupBy":
+        first("Ready", "group_purpose")
+        sampled("Grouping rows", "group_rows", "group_progress")
+        last("Grouping rows", "group_result")
+    elif scene.operation == "agg":
+        first("Ready", "agg_purpose")
+        sampled("Collecting values", "agg_collect", "agg_collect_progress")
+        sampled("Duplicate removed", "agg_duplicate", "agg_duplicate_progress")
+        sampled("Collected array", "agg_array", "agg_array_progress")
+        sampled("Comparing structs", "agg_compare", "agg_compare_progress")
+        sampled("Selected maximum struct", "agg_maximum", "agg_maximum_progress")
+        sampled("Combining values", "agg_values", "agg_values_progress")
+        if array_sort:
+            sampled("Sorting array elements", "select_sort", "select_sort_progress")
+        add(len(scene.frames) - 1, "result")
+    elif scene.operation == "join":
+        first("Ready", "join_purpose")
+        sampled("Key match", "join_match", "join_match_progress")
+        sampled("No matching key", "join_unmatched", "join_unmatched_progress")
+        add(len(scene.frames) - 1, "join_result")
+    elif scene.operation == "orderBy":
+        first("Ready", "order_purpose")
+        sampled("Ordering rows", "order_rows", "order_progress")
+        last("Ordering rows", "order_result")
+    elif scene.operation == "select":
+        if array_sort:
+            first("Ready", "select_project")
+            sampled("Sorting array elements", "select_sort", "select_sort_progress")
+            last("Sorting array elements", "select_result")
+        else:
+            first("Selected DataFrame", "select_project")
+            last("Selected DataFrame", "select_result")
+    elif scene.operation == "withColumn":
+        first("Ready", "with_column_start")
+        sampled("Updating record", "with_column_change", "with_column_progress")
+        last("Updating record", "with_column_result")
+    elif scene.operation in {"count", "collect", "first", "take", "show"}:
+        add(0, "action")
+    else:
+        add(0, "fallback")
+        add(len(scene.frames) - 1, "result")
+
+    if not by_frame:
+        add(0, "fallback")
+    return tuple(
+        (frame_index, tuple(milestones))
+        for frame_index, milestones in sorted(by_frame.items())
+    )
+
+
+def _curated_text_for_milestones(
+    scene: AnimationScene,
+    language: ExplanationLanguage | str,
+    style: ExplanationStyle | str,
+    expression_kinds: set[str],
+    array_sort: bool,
+) -> dict[str, str]:
+    curated: dict[str, str] = {}
     if scene.operation == "groupBy":
-        return ExplanationTopic.GROUP_ROWS
+        columns = scene.parameters if isinstance(scene.parameters, (tuple, list)) else ()
+        if "player_id" in columns:
+            curated["group_rows"] = generate_explanation(
+                ExplanationTopic.GROUP_ROWS,
+                language=language,
+                style=style,
+            )
     if scene.operation == "agg":
-        if "Comparing structs" in phases:
-            return ExplanationTopic.COMPARE_STRUCTS
-        if "Selected maximum struct" in phases:
-            return ExplanationTopic.SELECT_MAXIMUM
         aggregates = (
             scene.parameters.get("aggregates", ())
             if isinstance(scene.parameters, dict)
             else scene.parameters or ()
         )
-        uses_collect_set = any(
-            getattr(aggregate, "function", None) == "collect_set"
+        functions = {getattr(aggregate, "function", "") for aggregate in aggregates}
+        if "max_struct" in functions and functions <= {"max_struct"}:
+            curated["agg_compare"] = generate_explanation(
+                ExplanationTopic.COMPARE_STRUCTS,
+                language=language,
+                style=style,
+            )
+            curated["agg_maximum"] = generate_explanation(
+                ExplanationTopic.SELECT_MAXIMUM,
+                language=language,
+                style=style,
+            )
+        collect_columns = {
+            column
             for aggregate in aggregates
-        )
-        if uses_collect_set:
-            if "Duplicate removed" in phases:
-                return ExplanationTopic.REMOVE_DUPLICATES
-            if "Collecting values" in phases:
-                return ExplanationTopic.COLLECT_UNIQUE_NAMES
+            if getattr(aggregate, "function", None) == "collect_set"
+            for column in getattr(aggregate, "columns", ())
+        }
+        if collect_columns & {"name", "names", "player_name"}:
+            curated["agg_duplicate"] = generate_explanation(
+                ExplanationTopic.REMOVE_DUPLICATES,
+                language=language,
+                style=style,
+            )
+            if array_sort:
+                curated["agg_array"] = generate_explanation(
+                    ExplanationTopic.COLLECT_UNIQUE_NAMES,
+                    language=language,
+                    style=style,
+                )
     if scene.operation == "select":
-        if "Sorting array elements" in phases:
-            return ExplanationTopic.SORT_NAMES
-        return ExplanationTopic.PROJECT_RESULT
-    return None
+        if array_sort and expression_kinds:
+            curated_text = generate_explanation(
+                ExplanationTopic.SORT_NAMES,
+                language=language,
+                style=style,
+            )
+            curated["select_sort"] = (
+                curated_text
+                if "array_sort()" in curated_text
+                else f"array_sort(): {curated_text}"
+            )
+        elif not expression_kinds:
+            curated["select_project"] = generate_explanation(
+                ExplanationTopic.PROJECT_RESULT,
+                language=language,
+                style=style,
+            )
+    return curated
 
 
 def _narration_segments_for_scenes(
     scenes: list[AnimationScene],
     language: ExplanationLanguage | str,
     style: ExplanationStyle | str,
-) -> tuple[tuple[str, ...], dict[str, tuple[NarrationSegment, ...]]]:
+    config: VideoConfig = VideoConfig(),
+) -> tuple[
+    tuple[str, ...],
+    dict[str, tuple[tuple[int, NarrationSegment], ...]],
+]:
     scene_ids = tuple(
         f"scene-{index:04d}-{scene.operation}"
         for index, scene in enumerate(scenes)
     )
-    narration_by_scene: dict[str, tuple[NarrationSegment, ...]] = {}
-    for scene_id, scene in zip(scene_ids, scenes):
-        topic = _explanation_topic_for_scene(scene)
-        if topic is None:
-            continue
-        narration_by_scene[scene_id] = (
-            narration_segment_for_explanation(
-                topic,
-                expected_duration_seconds=1,
-                language=language,
-                style=style,
+    narration_by_scene: dict[str, tuple[tuple[int, NarrationSegment], ...]] = {}
+    for scene_index, (scene_id, scene) in enumerate(zip(scene_ids, scenes)):
+        parameters = scene.parameters
+        aggregates = (
+            parameters.get("aggregates", ())
+            if isinstance(parameters, dict)
+            else parameters or ()
+        ) if scene.operation == "agg" else ()
+        aggregate_functions = tuple(
+            dict.fromkeys(
+                getattr(aggregate, "function", "")
+                for aggregate in aggregates
+                if getattr(aggregate, "function", "")
+            )
+        )
+        expression_kinds = _scene_expression_kinds(scene)
+        array_sort = "array_sort" in expression_kinds or any(
+            getattr(aggregate, "sort_array", False) for aggregate in aggregates
+        )
+        windowed = "window" in expression_kinds
+        milestone_texts = _curated_text_for_milestones(
+            scene,
+            language,
+            style,
+            expression_kinds,
+            array_sort,
+        )
+        milestones = _narration_milestones(
+            scene,
+            windowed=windowed,
+            array_sort=array_sort,
+            max_milestone_spacing_frames=max(
+                1,
+                math.floor(3 * VIDEO_FPS / config.repeated_frames),
             ),
         )
+        entries = []
+        for milestone_index, (frame_index, event_names) in enumerate(milestones):
+            text = generate_milestone_explanation(
+                event_names,
+                aggregate_functions=aggregate_functions + (("array_sort",) if array_sort else ()),
+                milestone_texts=milestone_texts,
+                include_input=scene_index == 0 and milestone_index == 0,
+                include_transition=scene_index > 0 and milestone_index == 0,
+                include_final=(
+                    scene_index == len(scenes) - 1
+                    and milestone_index == len(milestones) - 1
+                ),
+                language=language,
+                style=style,
+            )
+            entries.append((
+                frame_index,
+                NarrationSegment(
+                    text=text,
+                    expected_duration_seconds=1,
+                    captions=(),
+                    language=ExplanationLanguage(language).value,
+                    explanation_style=ExplanationStyle(style).value,
+                ),
+            ))
+        narration_by_scene[scene_id] = tuple(entries)
     return scene_ids, narration_by_scene
 
 
@@ -200,33 +434,55 @@ async def _prepare_narration_timeline(
     transition_duration_seconds: float,
     output_directory: Path,
 ) -> NarrationTimeline:
-    scene_ids, narration_by_scene = _narration_segments_for_scenes(
-        scenes, language, style
+    scene_ids, segment_targets = _narration_segments_for_scenes(
+        scenes, language, style, config
     )
     provider = EdgeTTSProvider()
+    measured_segments: dict[str, list[tuple[int, NarrationSegment]]] = {}
+    audio_durations: dict[str, dict[int, float]] = {}
     for scene_index, scene_id in enumerate(scene_ids):
-        segments = narration_by_scene.get(scene_id, ())
-        if not segments:
-            continue
-        segment = segments[0]
-        audio_path = output_directory / f"narration-{scene_index:04d}.mp3"
-        await provider.synthesize(
-            SpeechRequest(segment.text, voice=voice, rate=rate),
-            audio_path,
-        )
-        measured_duration = measure_audio_duration(audio_path)
-        narration_by_scene[scene_id] = (
-            replace(
-                segment,
-                expected_duration_seconds=measured_duration,
-                audio_file=audio_path,
-            ),
-        )
+        for segment_index, (frame_index, segment) in enumerate(
+            segment_targets.get(scene_id, ())
+        ):
+            audio_path = output_directory / (
+                f"narration-{scene_index:04d}-{segment_index:04d}.mp3"
+            )
+            await provider.synthesize(
+                SpeechRequest(segment.text, voice=voice, rate=rate),
+                audio_path,
+            )
+            measured_duration = measure_audio_duration(audio_path)
+            measured_segments.setdefault(scene_id, []).append(
+                (
+                    frame_index,
+                    replace(
+                        segment,
+                        expected_duration_seconds=measured_duration,
+                        captions=(CaptionCue(segment.text, 0, measured_duration),),
+                        audio_file=audio_path,
+                    ),
+                )
+            )
+            audio_durations.setdefault(scene_id, {})[frame_index] = measured_duration
 
-    animation_durations = tuple(
-        len(scene.frames) * config.repeated_frames / VIDEO_FPS
-        for scene in scenes
-    )
+    narration_by_scene = {}
+    animation_durations = []
+    for scene_id, scene in zip(scene_ids, scenes):
+        frame_repeats = animation_frame_repeat_counts(
+            scene,
+            config,
+            audio_duration_by_frame=audio_durations.get(scene_id),
+        )
+        animation_durations.append(sum(frame_repeats) / VIDEO_FPS)
+        frame_starts = []
+        cursor = 0
+        for repeat_count in frame_repeats:
+            frame_starts.append(cursor / VIDEO_FPS)
+            cursor += repeat_count
+        narration_by_scene[scene_id] = tuple(
+            replace(segment, start_offset_seconds=frame_starts[frame_index])
+            for frame_index, segment in measured_segments.get(scene_id, ())
+        )
     return build_narration_timeline(
         scene_ids,
         animation_durations,
@@ -256,7 +512,7 @@ def _render_video_export(
     frame_duration = controls[1].select_slider(
         "Frame duration",
         options=(0.5, 0.75, 1.0, 1.5, 2.0),
-        value=0.75,
+        value=1.0,
         format_func=lambda value: f"{value:g} s",
     )
     playback_speed = controls[2].selectbox(
@@ -278,7 +534,7 @@ def _render_video_export(
     transition_duration = controls[4].select_slider(
         "Scene transition",
         options=(0.0, 0.25, 0.35, 0.5, 0.75),
-        value=0.35,
+        value=0.5,
         format_func=lambda value: "Off" if value == 0 else f"{value:g} s",
     )
     subtitle_modes = {

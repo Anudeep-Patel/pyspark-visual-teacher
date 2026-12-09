@@ -5,8 +5,15 @@ from unittest.mock import patch
 
 from edge_tts.exceptions import NoAudioReceived
 
-from app import _narration_segments_for_scenes, _prepare_narration_timeline
+from app import (
+    DEFAULT_CODE,
+    SAMPLE_ROWS,
+    _build_scenes,
+    _narration_segments_for_scenes,
+    _prepare_narration_timeline,
+)
 from pyspark_teacher.animation import build_scene
+from pyspark_teacher.engine import execute_pipeline
 from pyspark_teacher.explanations import (
     ExplanationLanguage,
     ExplanationSettings,
@@ -25,6 +32,7 @@ from pyspark_teacher.narration import (
 )
 from pyspark_teacher.edge_tts_provider import EdgeTTSProvider
 from pyspark_teacher.video_renderer import VideoConfig
+from pyspark_teacher.parser import parse_pipeline
 
 
 class NarrationTimelineTests(unittest.TestCase):
@@ -262,6 +270,58 @@ class EdgeTTSProviderTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NarrationExportIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sample_lesson_has_multiple_milestones_and_short_speech_gaps(self):
+        pipeline = parse_pipeline(DEFAULT_CODE)
+        result = execute_pipeline(pipeline, SAMPLE_ROWS)
+        scenes = _build_scenes(result, pipeline)
+        requests = []
+
+        class FakeProvider:
+            async def synthesize(self, request, output_path):
+                requests.append(request)
+                output_path.write_bytes(b"mock audio")
+                return output_path
+
+        with TemporaryDirectory() as directory:
+            with (
+                patch("app.EdgeTTSProvider", return_value=FakeProvider()),
+                patch("app.measure_audio_duration", return_value=1.234),
+            ):
+                timeline = await _prepare_narration_timeline(
+                    scenes,
+                    config=VideoConfig(frame_duration=1.0, transition_duration=0.5),
+                    language=ExplanationLanguage.ENGLISH,
+                    style=ExplanationStyle.CONVERSATIONAL,
+                    voice="en-US-AriaNeural",
+                    rate="+0%",
+                    transition_duration_seconds=0.5,
+                    output_directory=Path(directory),
+                )
+
+        self.assertEqual(len(requests), sum(len(scene.segments) for scene in timeline.scenes))
+        for scene in timeline.scenes:
+            with self.subTest(scene=scene.scene_id):
+                self.assertGreaterEqual(len(scene.segments), 2)
+                self.assertGreaterEqual(scene.duration_seconds, scene.animation_duration_seconds)
+                speech_ranges = sorted(
+                    (segment.start_offset_seconds, segment.end_offset_seconds)
+                    for segment in scene.segments
+                )
+                maximum_gap = max(
+                    (
+                        next_start - end
+                        for (_, end), (next_start, _) in zip(
+                            speech_ranges,
+                            speech_ranges[1:],
+                        )
+                    ),
+                    default=0,
+                )
+                self.assertLessEqual(maximum_gap, 3)
+        spoken_text = " ".join(request.text for request in requests)
+        for sample_value in ("pear", "apple", "oat", "rice"):
+            self.assertNotIn(sample_value, spoken_text.split())
+
     async def test_scene_association_uses_curated_text_and_synthesizes_with_settings(self):
         rows = ({"player_id": 1, "name": "private sample value"},)
         group_scene = build_scene(
@@ -279,11 +339,36 @@ class NarrationExportIntegrationTests(unittest.IsolatedAsyncioTestCase):
             scene_ids,
             ("scene-0000-groupBy", "scene-0001-filter"),
         )
-        self.assertEqual(tuple(narration_by_scene), ("scene-0000-groupBy",))
-        segment = narration_by_scene["scene-0000-groupBy"][0]
-        self.assertEqual(segment.language, "te-IN")
-        self.assertEqual(segment.explanation_style, "conversational")
-        self.assertNotIn("private sample value", segment.text)
+        self.assertEqual(tuple(narration_by_scene), scene_ids)
+        group_segments = [segment for _, segment in narration_by_scene[scene_ids[0]]]
+        filter_segments = [segment for _, segment in narration_by_scene[scene_ids[1]]]
+        self.assertGreaterEqual(len(group_segments), 2)
+        self.assertGreaterEqual(len(filter_segments), 2)
+        for segment in group_segments + filter_segments:
+            self.assertEqual(segment.language, "te-IN")
+            self.assertEqual(segment.explanation_style, "conversational")
+            self.assertNotIn("private sample value", segment.text)
+            self.assertNotIn("private predicate", segment.text)
+        self.assertIn("condition", " ".join(segment.text for segment in filter_segments))
+        self.assertIn("group", " ".join(segment.text for segment in group_segments).lower())
+        for segments in (group_segments, filter_segments):
+            speech_ranges = sorted(
+                (segment.start_offset_seconds, segment.end_offset_seconds)
+                for segment in segments
+            )
+            self.assertLessEqual(
+                max(
+                    (
+                        next_start - end
+                        for (_, end), (next_start, _) in zip(
+                            speech_ranges,
+                            speech_ranges[1:],
+                        )
+                    ),
+                    default=0,
+                ),
+                3,
+            )
 
         requests = []
 
@@ -312,17 +397,188 @@ class NarrationExportIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     output_directory=Path(directory),
                 )
 
-        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(requests), len(group_segments) + len(filter_segments))
         self.assertEqual(requests[0].voice, "te-IN-ShrutiNeural")
         self.assertEqual(requests[0].rate, "+10%")
-        self.assertEqual(requests[0].text, segment.text)
+        self.assertEqual(requests[0].text, group_segments[0].text)
         self.assertEqual(
             timeline.scenes[0].segments[0].expected_duration_seconds,
             1.234,
         )
-        self.assertEqual(timeline.scenes[0].segments[0].audio_file.name, "narration-0000.mp3")
-        self.assertEqual(timeline.scenes[1].segments, ())
+        self.assertEqual(
+            timeline.scenes[0].segments[0].audio_file.name,
+            "narration-0000-0000.mp3",
+        )
+        self.assertEqual(
+            timeline.scenes[1].segments[0].text,
+            filter_segments[0].text,
+        )
+        self.assertEqual(
+            timeline.scenes[1].caption_cues()[0].text,
+            timeline.scenes[1].segments[0].text,
+        )
+        self.assertAlmostEqual(
+            timeline.scenes[1].caption_cues()[0].end_seconds
+            - timeline.scenes[1].caption_cues()[0].start_seconds,
+            1.234,
+        )
         self.assertGreaterEqual(timeline.scenes[1].start_seconds, 1.234 + 0.25)
+
+    def test_supported_operations_receive_data_independent_narration(self):
+        rows = [
+            {"id": 1, "team": "private-team", "item": "private-item", "score": 2},
+            {"id": 2, "team": "private-team", "item": "private-item", "score": 1},
+        ]
+        cases = (
+            (
+                'result = df.filter("score > 0")',
+                {},
+                ("filter condition",),
+            ),
+            (
+                'result = df.select("score")',
+                {},
+                ("select()",),
+            ),
+            (
+                'result = df.withColumn("double", F.col("score") * 2)',
+                {},
+                ("withColumn()",),
+            ),
+            (
+                'result = df.join(df2, on="id", how="left")',
+                {"df2": [{"id": 1, "right": "private-right"}]},
+                ("join()",),
+            ),
+            (
+                'result = df.orderBy("score")',
+                {},
+                ("orderBy()",),
+            ),
+            (
+                'result = df.withColumn("rank", F.row_number().over('
+                'Window.partitionBy("team").orderBy("score")))',
+                {},
+                ("partitionBy()", "orderBy()"),
+            ),
+            (
+                'result = df.groupBy("team").agg('
+                'F.collect_set("item").alias("unique"), '
+                'F.sum("score").alias("total"))',
+                {},
+                ("groupBy()", "agg()", "collect_set()", "sum()"),
+            ),
+            (
+                'result = df.agg(F.collect_set("item").alias("unique"), '
+                'F.collect_list("item").alias("all"), F.count("*").alias("rows"), '
+                'F.sum("score").alias("total"), '
+                'F.max(F.struct("score", "item")).alias("best"), '
+                'F.array_sort(F.collect_set("item")).alias("sorted"))',
+                {},
+                (
+                    "collect_set()",
+                    "collect_list()",
+                    "count()",
+                    "sum()",
+                    "max(struct(...))",
+                    "F.struct()",
+                    "array_sort()",
+                ),
+            ),
+        )
+        for code, dataframes, expected_terms in cases:
+            with self.subTest(code=code):
+                pipeline = parse_pipeline(code)
+                result = execute_pipeline(pipeline, rows, dataframes)
+                scenes = _build_scenes(result, pipeline)
+                scene_ids, narration = _narration_segments_for_scenes(
+                    scenes,
+                    ExplanationLanguage.ENGLISH,
+                    ExplanationStyle.NATIVE,
+                )
+                self.assertEqual(tuple(narration), scene_ids)
+                for scene, entries in zip(scenes, narration.values()):
+                    self.assertGreaterEqual(len(entries), 1)
+                    if scene.operation in {
+                        "filter", "groupBy", "agg", "join", "orderBy", "withColumn"
+                    }:
+                        self.assertGreaterEqual(len(entries), 2)
+                    self.assertEqual(
+                        [frame for frame, _ in entries],
+                        sorted(set(frame for frame, _ in entries)),
+                    )
+                    self.assertEqual(
+                        len({segment.text for _, segment in entries}),
+                        len(entries),
+                    )
+                text = " ".join(
+                    segment.text
+                    for entries in narration.values()
+                    for _, segment in entries
+                )
+                for term in expected_terms:
+                    self.assertIn(term, text)
+                for private_value in ("private-team", "private-item", "private-right"):
+                    self.assertNotIn(private_value, text)
+
+    def test_input_and_final_output_are_explained_once(self):
+        pipeline = parse_pipeline(
+            'result = df.filter("score > 0").select("score")'
+        )
+        result = execute_pipeline(pipeline, [{"score": 7}])
+        scenes = _build_scenes(result, pipeline)
+        _, narration = _narration_segments_for_scenes(
+            scenes,
+            ExplanationLanguage.ENGLISH,
+            ExplanationStyle.NATIVE,
+        )
+        first_text = narration["scene-0000-filter"][0][1].text
+        final_text = narration["scene-0001-select"][0][1].text
+        self.assertIn("input DataFrame", first_text)
+        self.assertNotIn("input DataFrame", final_text)
+        self.assertIn("final DataFrame", final_text)
+        self.assertNotIn("7", first_text + final_text)
+
+    def test_array_narration_uses_dynamic_one_based_position_for_each_element(self):
+        pipeline = parse_pipeline(
+            'result = df.select(F.array_sort("items").alias("items"))'
+        )
+        result = execute_pipeline(
+            pipeline,
+            [{"items": ["third", "first", "second"]}],
+        )
+        scenes = [
+            build_scene(
+                step.before,
+                step.operation,
+                pipeline.operations[index].arguments,
+                step.after,
+                step.explanation,
+            )
+            for index, step in enumerate(result.steps)
+        ]
+        expected_terms = {
+            ExplanationLanguage.ENGLISH: "array_sort()",
+            ExplanationLanguage.TELUGU: "array_sort()",
+            ExplanationLanguage.HINDI: "array_sort()",
+        }
+        for language, expected_term in expected_terms.items():
+            with self.subTest(language=language):
+                _, narration_by_scene = _narration_segments_for_scenes(
+                    scenes,
+                    language,
+                    ExplanationStyle.NATIVE,
+                )
+                segments = narration_by_scene["scene-0000-select"]
+                self.assertGreaterEqual(len(segments), 2)
+                self.assertEqual(
+                    [frame for frame, _ in segments],
+                    sorted(set(frame for frame, _ in segments)),
+                )
+                self.assertIn(
+                    expected_term,
+                    " ".join(segment.text for _, segment in segments),
+                )
 
 
 class MultilingualExplanationTests(unittest.TestCase):
