@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 import json
-from typing import Any
+from typing import Any, Sequence
 
 import streamlit as st
 
@@ -109,7 +109,7 @@ def _struct_progress_html(progress: StructProgress) -> str:
     )
 
 
-def _operation_code_html(operations: tuple[str, ...], active_index: int) -> str:
+def _operation_code_html(operations: Sequence[str], active_index: int) -> str:
     lines = "".join(
         "<div class='visual-code-line"
         f"{' active' if index == active_index else ''}'>"
@@ -134,7 +134,7 @@ def _operation_code_html(operations: tuple[str, ...], active_index: int) -> str:
     )
 
 
-def render_operation_code(operations: tuple[str, ...], active_index: int) -> None:
+def render_operation_code(operations: Sequence[str], active_index: int) -> None:
     """Render operation source with the currently animated operation highlighted."""
     st.html(_operation_code_html(operations, active_index))
 
