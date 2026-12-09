@@ -13,7 +13,11 @@ from pyspark_teacher.animation import AnimationScene, build_scene, purpose_for
 from pyspark_teacher.csv_io import read_csv, rows_to_csv
 from pyspark_teacher.engine import ExecutionResult, execute_pipeline
 from pyspark_teacher.parser import Operation, Pipeline, PipelineError, parse_pipeline
-from pyspark_teacher.renderer import dataframe_change_summary, render_scene
+from pyspark_teacher.renderer import (
+    dataframe_change_summary,
+    render_operation_code,
+    render_scene,
+)
 
 SAMPLE_ROWS = [
     {"category": "fruit", "item": "pear", "score": 4},
@@ -129,10 +133,32 @@ def _update_player(action: str, signature: str, frame_counts: tuple[int, ...]) -
         state.update(scene=0, frame=0, playing=True, last_advance=time.monotonic())
     else:
         raise ValueError(f"Unknown animation player action: {action}")
+    st.rerun(scope="app")
 
 
-@st.fragment(run_every=0.2)
+def _player_refresh_interval(state: Any, signature: str) -> float | None:
+    if (
+        isinstance(state, dict)
+        and state.get("signature") == signature
+        and state.get("playing") is True
+    ):
+        return 0.2
+    return None
+
+
 def _render_player(
+    scenes: list[AnimationScene],
+    operations: tuple[Operation, ...],
+    signature: str,
+) -> None:
+    state = st.session_state.get("visual_player")
+    player_fragment = st.fragment(
+        run_every=_player_refresh_interval(state, signature)
+    )(_render_player_fragment)
+    player_fragment(scenes, operations, signature)
+
+
+def _render_player_fragment(
     scenes: list[AnimationScene],
     operations: tuple[Operation, ...],
     signature: str,
@@ -203,15 +229,20 @@ def _render_player(
         else:
             state["playing"] = False
         state["last_advance"] = time.monotonic()
+        if not state["playing"]:
+            st.session_state.visual_player = state
+            st.rerun(scope="app")
 
     scene_index = state["scene"]
     scene = scenes[scene_index]
     frame_index = state["frame"]
-    source_code = operations[scene_index].source_code
     code_column, explanation_column = st.columns([1, 1.4])
     with code_column:
         st.caption("Transformation code")
-        st.code(source_code or scene.operation, language="python")
+        render_operation_code(
+            tuple(operation.source_code or operation.name for operation in operations),
+            scene_index,
+        )
     with explanation_column:
         st.caption("Why it is used")
         st.write(purpose_for(scene.operation))
