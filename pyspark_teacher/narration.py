@@ -52,6 +52,8 @@ class NarrationSegment:
     audio_file: Path | None = None
     start_offset_seconds: float = 0
     pause_after_seconds: float = 0
+    language: str = "en-US"
+    explanation_style: str = "native"
 
     def __post_init__(self) -> None:
         if not self.text.strip():
@@ -63,6 +65,10 @@ class NarrationSegment:
         )
         _validate_seconds(self.start_offset_seconds, "Narration start offset")
         _validate_seconds(self.pause_after_seconds, "Narration pause")
+        if not self.language.strip():
+            raise ValueError("Narration language cannot be empty.")
+        if not self.explanation_style.strip():
+            raise ValueError("Narration explanation style cannot be empty.")
         if any(cue.end_seconds > self.expected_duration_seconds for cue in self.captions):
             raise ValueError("Caption timing must fit within its narration segment.")
         if self.audio_file is not None and not isinstance(self.audio_file, Path):

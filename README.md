@@ -50,7 +50,7 @@ temporary files are removed when rendering fails. Videos have no audio or
 narration. Playback speed changes the duration of animation states and
 transitions; the rendered duration also includes the title and summary cards.
 
-## Narration architecture (Phase 5.1)
+## Narration architecture (Phases 5.1–5.2)
 
 `pyspark_teacher.narration` defines provider-neutral speech requests, narration
 segments, caption cues, and a shared `NarrationTimeline`. `build_narration_timeline`
@@ -87,6 +87,18 @@ content should explain the current visual state (group membership, duplicate
 elimination, array sorting, or struct comparisons) and avoid repeating intro,
 transformation-summary, and final-summary text. Avoid sending user data to the
 remote speech service in generated narration.
+
+`pyspark_teacher.explanations` adds curated deterministic templates for
+animation events. `ExplanationSettings` keeps locale (`en-US`, `te-IN`, or
+`hi-IN`) independent from style (`native`, `conversational`, or `technical`);
+an omitted style defaults to `native`. The generator does not invoke TTS or
+translate arbitrary text. Its returned text and locale/style metadata can be
+stored in the existing `NarrationSegment` with
+`narration_segment_for_explanation`. Technical templates preserve PySpark
+function names and code. These are authored sample templates, not an evaluation
+of AI translation quality. Extending event coverage requires reviewed,
+deterministic templates; Phase 5.2 still needs to connect those scene-specific
+explanations and captions to the common playback timeline.
 
 ## Supported subset
 
