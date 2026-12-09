@@ -18,6 +18,7 @@ import imageio_ffmpeg
 from PIL import Image, ImageDraw, ImageFont
 
 from .animation import AnimationScene
+from .narration import NarrationTimeline
 
 
 VIDEO_FPS = 24
@@ -779,6 +780,7 @@ def _subtitle_cues(
     scenes: Sequence[AnimationScene],
     final_dataframe: Sequence[dict],
     config: VideoConfig,
+    narration_timeline: NarrationTimeline | None = None,
 ) -> Iterator[_SubtitleCue]:
     yield _SubtitleCue(
         0,
@@ -786,6 +788,7 @@ def _subtitle_cues(
         "Interactive PySpark visual lesson",
     )
     cursor = config.repeated_frames + config.transition_frame_count
+    hold_frames = _narration_hold_frames(scenes, config, narration_timeline)
     for scene_index, scene in enumerate(scenes):
         run_start = cursor
         run_end = cursor
@@ -816,6 +819,9 @@ def _subtitle_cues(
                 run_start = cursor
             cursor = frame_end
             run_end = cursor
+        if previous_caption is not None:
+            run_end += hold_frames[scene_index]
+            cursor += hold_frames[scene_index]
         if previous_caption is not None:
             yield from emit_caption(previous_caption, run_start, run_end)
         if scene_index + 1 < len(scenes):
@@ -973,8 +979,12 @@ def _embed_subtitles(video_path: Path, subtitle_path: Path) -> None:
                     "-map",
                     "0:v:0",
                     "-map",
+                    "0:a?",
+                    "-map",
                     "1:0",
                     "-c:v",
+                    "copy",
+                    "-c:a",
                     "copy",
                     "-c:s",
                     "mov_text",
@@ -999,6 +1009,194 @@ def _embed_subtitles(video_path: Path, subtitle_path: Path) -> None:
             raise VideoRenderError("FFmpeg produced an empty subtitled MP4.")
         _disable_mp4_subtitle_track(temporary_path)
         temporary_path.replace(video_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def measure_audio_duration(audio_path: str | Path) -> float:
+    """Return decoded audio duration using FFmpeg's output sample count."""
+    path = Path(audio_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Narration audio file does not exist: {path}")
+    try:
+        result = subprocess.run(
+            [
+                imageio_ffmpeg.get_ffmpeg_exe(),
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                "-map",
+                "0:a:0",
+                "-f",
+                "s16le",
+                "-ac",
+                "1",
+                "-ar",
+                "8000",
+                "pipe:1",
+            ],
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        details = (
+            error.stderr.decode("utf-8", errors="replace").strip()
+            if isinstance(error, subprocess.CalledProcessError) and error.stderr
+            else str(error)
+        )
+        raise VideoRenderError(f"Could not measure narration audio duration: {details}") from error
+    sample_count = len(result.stdout) // 2
+    if sample_count == 0 or len(result.stdout) % 2:
+        raise VideoRenderError("Narration audio contains no measurable PCM samples.")
+    return sample_count / 8000
+
+
+def _narration_hold_frames(
+    scenes: Sequence[AnimationScene],
+    config: VideoConfig,
+    narration_timeline: NarrationTimeline | None,
+) -> tuple[int, ...]:
+    if narration_timeline is None:
+        return (0,) * len(scenes)
+    if len(narration_timeline.scenes) != len(scenes):
+        raise ValueError("Narration timeline must contain one entry per animation scene.")
+    hold_frames = []
+    for index, (scene, narrated_scene) in enumerate(
+        zip(scenes, narration_timeline.scenes)
+    ):
+        animation_duration = len(scene.frames) * config.repeated_frames / VIDEO_FPS
+        if not math.isclose(
+            narrated_scene.animation_duration_seconds,
+            animation_duration,
+            abs_tol=1e-9,
+        ):
+            raise ValueError("Narration timeline animation duration does not match the video.")
+        expected_transition = (
+            config.transition_frame_count / VIDEO_FPS
+            if index + 1 < len(scenes)
+            else 0
+        )
+        if not math.isclose(
+            narrated_scene.transition_after_seconds,
+            expected_transition,
+            abs_tol=1e-9,
+        ):
+            raise ValueError("Narration timeline transition duration does not match the video.")
+        hold_frames.append(
+            max(
+                0,
+                math.ceil(
+                    (narrated_scene.duration_seconds - animation_duration) * VIDEO_FPS
+                    - 1e-9
+                ),
+            )
+        )
+    return tuple(hold_frames)
+
+
+def _mux_narration_audio(
+    video_path: Path,
+    narration_timeline: NarrationTimeline,
+    config: VideoConfig,
+    video_duration_seconds: float,
+) -> None:
+    audio_segments = tuple(
+        (scene_index, scene, segment)
+        for scene_index, scene in enumerate(narration_timeline.scenes)
+        for segment in scene.segments
+    )
+    if not audio_segments:
+        return
+    for _, _, segment in audio_segments:
+        if segment.audio_file is None or not segment.audio_file.is_file():
+            raise VideoRenderError("A narration segment is missing its generated audio file.")
+
+    intro_offset = (
+        config.repeated_frames + config.transition_frame_count
+    ) / VIDEO_FPS
+    scene_offsets = []
+    timeline_cursor = 0.0
+    for index, scene in enumerate(narration_timeline.scenes):
+        scene_offsets.append(timeline_cursor)
+        animation_duration = scene.animation_duration_seconds
+        hold_frames = max(
+            0,
+            math.ceil(
+                (scene.duration_seconds - animation_duration) * VIDEO_FPS - 1e-9
+            ),
+        )
+        timeline_cursor += animation_duration + hold_frames / VIDEO_FPS
+        if index + 1 < len(narration_timeline.scenes):
+            timeline_cursor += scene.transition_after_seconds
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=video_path.parent,
+            prefix=f".{video_path.stem}.",
+            suffix=".audio.mp4",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+
+        command = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-i", str(video_path)]
+        for _, _, segment in audio_segments:
+            command.extend(("-i", str(segment.audio_file)))
+        filters = []
+        labels = []
+        for index, (scene_index, _, segment) in enumerate(audio_segments):
+            input_index = index + 1
+            start_seconds = (
+                intro_offset
+                + scene_offsets[scene_index]
+                + segment.start_offset_seconds
+            )
+            delay_milliseconds = round(start_seconds * 1000)
+            label = f"narration{index}"
+            filters.append(
+                f"[{input_index}:a:0]adelay=delays={delay_milliseconds}:all=1[{label}]"
+            )
+            labels.append(f"[{label}]")
+        filters.append(
+            "".join(labels)
+            + f"amix=inputs={len(labels)}:duration=longest:dropout_transition=0,"
+            + f"apad=whole_dur={video_duration_seconds:.6f},"
+            + f"atrim=duration={video_duration_seconds:.6f}[audio]"
+        )
+        command.extend(
+            (
+                "-filter_complex",
+                ";".join(filters),
+                "-map",
+                "0:v:0",
+                "-map",
+                "[audio]",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-t",
+                f"{video_duration_seconds:.6f}",
+                "-movflags",
+                "+faststart",
+                str(temporary_path),
+            )
+        )
+        try:
+            subprocess.run(command, check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as error:
+            details = error.stderr.strip() if error.stderr else str(error)
+            raise VideoRenderError(
+                f"Could not add narration audio to MP4: {details[-2000:]}"
+            ) from error
+        if not temporary_path.is_file() or temporary_path.stat().st_size == 0:
+            raise VideoRenderError("FFmpeg produced an empty narrated MP4.")
+        temporary_path.replace(video_path)
+    except OSError as error:
+        raise VideoRenderError(f"Could not add narration audio to MP4: {error}") from error
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
@@ -1040,6 +1238,7 @@ def render_video(
     config: VideoConfig = VideoConfig(),
     progress_callback: Callable[[int, int], None] | None = None,
     final_dataframe: Sequence[dict] | None = None,
+    narration_timeline: NarrationTimeline | None = None,
 ) -> VideoRenderResult:
     """Encode intro, scene frames, and final summary to MP4 plus timed SRT."""
     config.validate()
@@ -1057,12 +1256,15 @@ def render_video(
         final_dataframe if final_dataframe is not None else scenes[-1].output_dataframe
     )
 
+    hold_frames = _narration_hold_frames(scenes, config, narration_timeline)
     animation_frames = sum(len(scene.frames) for scene in scenes)
     transition_frames = config.transition_frame_count * (len(scenes) + 1)
     encoded_frames = (
-        (animation_frames + 2) * config.repeated_frames + transition_frames
+        (animation_frames + 2) * config.repeated_frames
+        + transition_frames
+        + sum(hold_frames)
     )
-    cues = tuple(_subtitle_cues(scenes, final_rows, config))
+    cues = tuple(_subtitle_cues(scenes, final_rows, config, narration_timeline))
     writer = None
     completed_frames = 0
     cue_index = 0
@@ -1145,6 +1347,10 @@ def render_video(
                     send_transition(previous_pixels, pixels)
                 send_repeated(pixels)
                 previous_pixels = pixels
+            for _ in range(hold_frames[scene_index]):
+                send_frame(previous_pixels)
+                if progress_callback is not None:
+                    progress_callback(completed_frames, encoded_frames)
         summary = _render_summary_frame(title, final_rows, config.resolution).tobytes()
         send_transition(previous_pixels, summary)
         send_repeated(summary)
@@ -1152,6 +1358,13 @@ def render_video(
         writer = None
         if not destination.is_file() or destination.stat().st_size == 0:
             raise VideoRenderError("The MP4 encoder produced an empty output file.")
+        if narration_timeline is not None:
+            _mux_narration_audio(
+                destination,
+                narration_timeline,
+                config,
+                encoded_frames / VIDEO_FPS,
+            )
         _write_srt(subtitle_path, iter(cues))
         if config.subtitle_mode == "embedded":
             _embed_subtitles(destination, subtitle_path)

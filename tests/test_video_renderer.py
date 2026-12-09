@@ -15,7 +15,13 @@ from app import (
     _render_video_download,
     _render_video_export,
 )
+from pyspark_teacher.animation import build_scene
 from pyspark_teacher.engine import execute_pipeline
+from pyspark_teacher.narration import (
+    NarrationSegment,
+    SpeechProviderUnavailable,
+    build_narration_timeline,
+)
 from pyspark_teacher.parser import parse_pipeline
 from pyspark_teacher.video_renderer import (
     VIDEO_FPS,
@@ -32,6 +38,7 @@ from pyspark_teacher.video_renderer import (
     _subtitle_pieces,
     _visible_columns,
     _visible_row_indices,
+    measure_audio_duration,
     render_video,
 )
 
@@ -267,6 +274,24 @@ class VideoRendererTests(unittest.TestCase):
         self.assertTrue(has_subtitle_stream(embedded_path))
         self.assertFalse(has_subtitle_stream(burned_path))
         self.assertFalse(has_subtitle_stream(clean_path))
+        for path in (embedded_path, burned_path, clean_path):
+            probe = subprocess.run(
+                [
+                    imageio_ffmpeg.get_ffmpeg_exe(),
+                    "-v",
+                    "error",
+                    "-i",
+                    str(path),
+                    "-map",
+                    "0:a:0",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(probe.returncode, 0)
         self.assertTrue(rendered.subtitle_path.is_file())
         self.assertTrue(clean.subtitle_path.is_file())
         embedded_probe = subprocess.run(
@@ -319,6 +344,142 @@ class VideoRendererTests(unittest.TestCase):
             )
         )
 
+    def test_narration_audio_is_synchronized_and_preserved_in_all_subtitle_modes(self):
+        code = 'result = df.filter("score > 0")'
+        _, _, scenes = self._render_pipeline(code, [{"score": 1}])
+        audio_path = Path(self.temporary_directory.name) / "speech.wav"
+        subprocess.run(
+            [
+                imageio_ffmpeg.get_ffmpeg_exe(),
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:a",
+                "pcm_s16le",
+                str(audio_path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        audio_duration = measure_audio_duration(audio_path)
+        self.assertAlmostEqual(audio_duration, 1, delta=0.01)
+        animation_duration = len(scenes[0].frames) * self.config.repeated_frames / VIDEO_FPS
+        segment = NarrationSegment(
+            text="The rows are grouped.",
+            expected_duration_seconds=audio_duration,
+            captions=(),
+            audio_file=audio_path,
+        )
+        timeline = build_narration_timeline(
+            ("scene-0-filter",),
+            (animation_duration,),
+            {"scene-0-filter": (segment,)},
+            transition_duration_seconds=0,
+        )
+        hold_frames = round(
+            (timeline.scenes[0].duration_seconds - animation_duration) * VIDEO_FPS
+        )
+        expected_encoded_frames = (
+            (len(scenes[0].frames) + 2) * self.config.repeated_frames
+            + 2 * self.config.transition_frame_count
+            + hold_frames
+        )
+
+        outputs = {}
+        for mode in ("none", "embedded", "burned_in"):
+            output_path = Path(self.temporary_directory.name) / f"{mode}.mp4"
+            rendered = render_video(
+                scenes,
+                output_path,
+                title="Filter lesson",
+                source_code=code,
+                config=replace(self.config, subtitle_mode=mode),
+                narration_timeline=timeline,
+            )
+            outputs[mode] = (output_path, rendered)
+            self.assertEqual(rendered.encoded_frames, expected_encoded_frames)
+            self.assertTrue(rendered.subtitle_path.is_file())
+            audio_probe = subprocess.run(
+                [
+                    imageio_ffmpeg.get_ffmpeg_exe(),
+                    "-v",
+                    "error",
+                    "-i",
+                    str(output_path),
+                    "-map",
+                    "0:a:0",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(audio_probe.returncode, 0, audio_probe.stderr)
+            measured_output_audio = measure_audio_duration(output_path)
+            self.assertAlmostEqual(
+                measured_output_audio,
+                rendered.duration_seconds,
+                delta=0.08,
+            )
+
+        embedded_path, embedded = outputs["embedded"]
+        embedded_probe = subprocess.run(
+            [imageio_ffmpeg.get_ffmpeg_exe(), "-i", str(embedded_path)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("Subtitle:", embedded_probe.stderr)
+        self.assertIn("Audio:", embedded_probe.stderr)
+        subtitle_streams = [
+            line
+            for line in embedded_probe.stderr.splitlines()
+            if "Subtitle:" in line
+        ]
+        self.assertEqual(len(subtitle_streams), 1)
+        self.assertNotIn("(default)", subtitle_streams[0])
+        for mode in ("none", "burned_in"):
+            path, _ = outputs[mode]
+            probe = subprocess.run(
+                [
+                    imageio_ffmpeg.get_ffmpeg_exe(),
+                    "-v",
+                    "error",
+                    "-i",
+                    str(path),
+                    "-map",
+                    "0:s:0",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(probe.returncode, 0)
+
+        decoded = imageio_ffmpeg.read_frames(
+            str(outputs["none"][0]), pix_fmt="rgb24"
+        )
+        next(decoded)
+        frames = [next(decoded) for _ in range(expected_encoded_frames)]
+        decoded.close()
+        held_frame_difference = ImageChops.difference(
+            Image.frombytes("RGB", self.config.resolution, frames[23]),
+            Image.frombytes(
+                "RGB",
+                self.config.resolution,
+                frames[23 + hold_frames],
+            ),
+        )
+        self.assertLess(sum(ImageStat.Stat(held_frame_difference).mean) / 3, 2)
+        self.assertEqual(
+            list(Path(self.temporary_directory.name).glob(".*.audio.mp4")),
+            [],
+        )
+
     def test_download_button_receives_mp4_bytes_and_mime_type(self):
         payload = b"\x00\x00\x00\x18ftypisom"
         with patch("app.st.download_button") as download_button:
@@ -361,6 +522,46 @@ class VideoRendererTests(unittest.TestCase):
             [button.label for button in app.get("download_button")],
             ["Download MP4", "Download subtitles (SRT)"],
         )
+
+    def test_streamlit_reports_tts_failure_without_exporting_partial_files(self):
+        scene = build_scene(
+            ({"player_id": 1},),
+            "groupBy",
+            ("player_id",),
+            ({"player_id": 1},),
+            "Group rows.",
+        )
+
+        class UnavailableProvider:
+            async def synthesize(self, request, output_path):
+                output_path.write_bytes(b"partial")
+                raise SpeechProviderUnavailable("service offline")
+
+        temporary_directory_factory = tempfile.TemporaryDirectory
+        temporary_directories = []
+
+        def create_temporary_directory(*args, **kwargs):
+            directory = temporary_directory_factory(*args, **kwargs)
+            temporary_directories.append(Path(directory.name))
+            return directory
+
+        with (
+            patch("app.EdgeTTSProvider", return_value=UnavailableProvider()),
+            patch("app.tempfile.TemporaryDirectory", create_temporary_directory),
+        ):
+            app = AppTest.from_function(
+                _render_video_export_test,
+                args=([scene], "groupBy"),
+                default_timeout=30,
+            ).run()
+            app.checkbox[0].check().run()
+            app.button[0].click().run()
+
+        self.assertEqual(app.exception, [])
+        self.assertIn("Narration synthesis failed: service offline", app.error[0].value)
+        self.assertEqual(app.get("download_button"), [])
+        self.assertTrue(temporary_directories)
+        self.assertTrue(all(not directory.exists() for directory in temporary_directories))
 
     def test_dataframe_row_and_column_visibility_preserves_focused_row(self):
         rows = tuple(

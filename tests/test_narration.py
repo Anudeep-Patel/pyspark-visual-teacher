@@ -5,6 +5,8 @@ from unittest.mock import patch
 
 from edge_tts.exceptions import NoAudioReceived
 
+from app import _narration_segments_for_scenes, _prepare_narration_timeline
+from pyspark_teacher.animation import build_scene
 from pyspark_teacher.explanations import (
     ExplanationLanguage,
     ExplanationSettings,
@@ -22,6 +24,7 @@ from pyspark_teacher.narration import (
     build_narration_timeline,
 )
 from pyspark_teacher.edge_tts_provider import EdgeTTSProvider
+from pyspark_teacher.video_renderer import VideoConfig
 
 
 class NarrationTimelineTests(unittest.TestCase):
@@ -256,6 +259,70 @@ class EdgeTTSProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_narration_is_rejected_before_provider_call(self):
         with self.assertRaisesRegex(ValueError, "Speech request text cannot be empty"):
             SpeechRequest(" ")
+
+
+class NarrationExportIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scene_association_uses_curated_text_and_synthesizes_with_settings(self):
+        rows = ({"player_id": 1, "name": "private sample value"},)
+        group_scene = build_scene(
+            rows, "groupBy", ("player_id",), rows, "Group the rows."
+        )
+        filter_scene = build_scene(
+            rows, "filter", ("private predicate",), rows, "Filter rows."
+        )
+        scene_ids, narration_by_scene = _narration_segments_for_scenes(
+            [group_scene, filter_scene],
+            ExplanationLanguage.TELUGU,
+            ExplanationStyle.CONVERSATIONAL,
+        )
+        self.assertEqual(
+            scene_ids,
+            ("scene-0000-groupBy", "scene-0001-filter"),
+        )
+        self.assertEqual(tuple(narration_by_scene), ("scene-0000-groupBy",))
+        segment = narration_by_scene["scene-0000-groupBy"][0]
+        self.assertEqual(segment.language, "te-IN")
+        self.assertEqual(segment.explanation_style, "conversational")
+        self.assertNotIn("private sample value", segment.text)
+
+        requests = []
+
+        class FakeProvider:
+            async def synthesize(self, request, output_path):
+                requests.append(request)
+                output_path.write_bytes(b"mock mp3")
+                return output_path
+
+        with TemporaryDirectory() as directory:
+            with (
+                patch("app.EdgeTTSProvider", return_value=FakeProvider()),
+                patch("app.measure_audio_duration", return_value=1.234),
+            ):
+                timeline = await _prepare_narration_timeline(
+                    [group_scene, filter_scene],
+                    config=VideoConfig(
+                        frame_duration=0.5,
+                        transition_duration=0.25,
+                    ),
+                    language=ExplanationLanguage.TELUGU,
+                    style=ExplanationStyle.CONVERSATIONAL,
+                    voice="te-IN-ShrutiNeural",
+                    rate="+10%",
+                    transition_duration_seconds=0.25,
+                    output_directory=Path(directory),
+                )
+
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].voice, "te-IN-ShrutiNeural")
+        self.assertEqual(requests[0].rate, "+10%")
+        self.assertEqual(requests[0].text, segment.text)
+        self.assertEqual(
+            timeline.scenes[0].segments[0].expected_duration_seconds,
+            1.234,
+        )
+        self.assertEqual(timeline.scenes[0].segments[0].audio_file.name, "narration-0000.mp3")
+        self.assertEqual(timeline.scenes[1].segments, ())
+        self.assertGreaterEqual(timeline.scenes[1].start_seconds, 1.234 + 0.25)
 
 
 class MultilingualExplanationTests(unittest.TestCase):

@@ -32,6 +32,9 @@ downloaded as JSON, and the final output can be downloaded as CSV.
    1080p), the duration of each animation state, playback speed, H.264 quality,
    scene transition duration, and subtitle mode. Embedded selectable subtitles
    are enabled by default; burned-in and clean-video modes are also available.
+   Spoken narration is optional and disabled by default. When enabled, choose
+   English, Telugu, or Hindi, a curated explanation style and matching voice,
+   plus a speech rate.
 3. Select **Generate MP4** and follow the progress indicator. The exported
    video contains an introductory title, the existing history-backed
    `AnimationScene` frames, transitions between scenes, and a final DataFrame
@@ -46,11 +49,15 @@ downloaded as JSON, and the final output can be downloaded as CSV.
 
 MP4 is H.264 with `yuv420p` pixel format for broad desktop/mobile player
 compatibility. Rendering is streamed frame-by-frame to limit memory use, and
-temporary files are removed when rendering fails. Videos have no audio or
-narration. Playback speed changes the duration of animation states and
-transitions; the rendered duration also includes the title and summary cards.
+temporary files are removed when rendering fails. Narration-enabled exports
+contain speech for supported curated scene explanations; other scenes remain
+silent. When speech outlasts a scene's animation, the final animation frame is
+held until the narration finishes. Narration remains opt-in, so exports without
+it retain the existing video-only behavior. Playback speed changes the duration
+of animation states and transitions; the rendered duration also includes the
+title and summary cards.
 
-## Narration architecture (Phases 5.1–5.2)
+## Narration architecture (Phases 5.1–5.4)
 
 `pyspark_teacher.narration` defines provider-neutral speech requests, narration
 segments, caption cues, and a shared `NarrationTimeline`. `build_narration_timeline`
@@ -60,23 +67,22 @@ optional so the timeline can be planned before synthesis. Caption times are
 relative to their segment; `NarratedScene.caption_cues()` resolves them to
 timeline times.
 
-The timeline planner sets each scene duration to the longer of its animation
-duration and its narration track (including configured pauses), then places the
-next scene after that duration and its transition. The interactive player and
-MP4 renderer should consume this same plan in a later integration milestone.
-Currently they have independent timing: the browser advances frames at about
-0.8 seconds per frame divided by playback speed, while MP4 timing comes from
-encoded frame repeats and transitions. Phase 5.2 must replace those separate
-advance calculations with timeline lookups; this phase does not change player,
-video, or subtitle behavior.
+For MP4 export, the timeline planner sets each scene duration to the longer of
+its animation duration and its measured narration track, then places the next
+scene after that duration and its transition. The MP4 renderer continues to
+consume the existing `AnimationScene` frames and holds the last frame when
+speech runs longer. Interactive browser playback is not narrated and retains
+its existing timing. Existing subtitle modes and SRT downloads remain
+available; subtitles are not replaced with the narration text.
 
 The async `SpeechProvider` protocol accepts a `SpeechRequest` with voice, rate,
 and pitch settings and writes audio to a caller-provided path.
 `pyspark_teacher.edge_tts_provider.EdgeTTSProvider` implements this contract
 with the `edge-tts` package and generates MP3 audio. Configure a compatible Edge
 voice in the request for English (`en-*`), Telugu (`te-IN`), or Hindi
-(`hi-IN`). The adapter writes to a temporary file and only publishes the
-requested output file after synthesis completes successfully.
+(`hi-IN`). MP3 duration is measured by decoding audio samples with the bundled
+FFmpeg executable. The adapter writes to a temporary file and only publishes
+the requested output file after synthesis completes successfully.
 
 Edge TTS uses an online Microsoft speech service and requires internet access.
 The `edge-tts` Python package is licensed under GPL-3.0; review that license
@@ -98,9 +104,10 @@ translate arbitrary text. Its returned text and locale/style metadata can be
 stored in the existing `NarrationSegment` with
 `narration_segment_for_explanation`. Technical templates preserve PySpark
 function names and code. These are authored sample templates, not an evaluation
-of AI translation quality. Extending event coverage requires reviewed,
-deterministic templates; Phase 5.2 still needs to connect those scene-specific
-explanations and captions to the common playback timeline.
+of AI translation quality. Only curated explanation text is sent to Edge TTS;
+user code and DataFrame/sample contents are not. Narration is currently limited
+to scenes with a matching curated explanation; extending event coverage
+requires reviewed, deterministic templates.
 
 ## Supported subset
 

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,14 +15,34 @@ import streamlit as st
 
 from pyspark_teacher.animation import AnimationScene, build_scene, purpose_for
 from pyspark_teacher.csv_io import read_csv, rows_to_csv
+from pyspark_teacher.edge_tts_provider import EdgeTTSProvider
 from pyspark_teacher.engine import ExecutionResult, execute_pipeline
+from pyspark_teacher.explanations import (
+    ExplanationLanguage,
+    ExplanationStyle,
+    ExplanationTopic,
+    narration_segment_for_explanation,
+)
+from pyspark_teacher.narration import (
+    NarrationSegment,
+    NarrationTimeline,
+    SpeechProviderError,
+    SpeechRequest,
+    build_narration_timeline,
+)
 from pyspark_teacher.parser import Operation, Pipeline, PipelineError, parse_pipeline
 from pyspark_teacher.renderer import (
     dataframe_change_summary,
     render_operation_code,
     render_scene,
 )
-from pyspark_teacher.video_renderer import VideoConfig, VideoRenderError, render_video
+from pyspark_teacher.video_renderer import (
+    VIDEO_FPS,
+    VideoConfig,
+    VideoRenderError,
+    measure_audio_duration,
+    render_video,
+)
 
 SAMPLE_ROWS = [
     {"category": "fruit", "item": "pear", "score": 4},
@@ -110,6 +132,109 @@ def _render_walkthrough(result: ExecutionResult, pipeline: Pipeline) -> None:
     _render_player(scenes, pipeline.operations, signature)
 
 
+def _explanation_topic_for_scene(
+    scene: AnimationScene,
+) -> ExplanationTopic | None:
+    phases = {frame.phase for frame in scene.frames}
+    if scene.operation == "groupBy":
+        return ExplanationTopic.GROUP_ROWS
+    if scene.operation == "agg":
+        if "Comparing structs" in phases:
+            return ExplanationTopic.COMPARE_STRUCTS
+        if "Selected maximum struct" in phases:
+            return ExplanationTopic.SELECT_MAXIMUM
+        aggregates = (
+            scene.parameters.get("aggregates", ())
+            if isinstance(scene.parameters, dict)
+            else scene.parameters or ()
+        )
+        uses_collect_set = any(
+            getattr(aggregate, "function", None) == "collect_set"
+            for aggregate in aggregates
+        )
+        if uses_collect_set:
+            if "Duplicate removed" in phases:
+                return ExplanationTopic.REMOVE_DUPLICATES
+            if "Collecting values" in phases:
+                return ExplanationTopic.COLLECT_UNIQUE_NAMES
+    if scene.operation == "select":
+        if "Sorting array elements" in phases:
+            return ExplanationTopic.SORT_NAMES
+        return ExplanationTopic.PROJECT_RESULT
+    return None
+
+
+def _narration_segments_for_scenes(
+    scenes: list[AnimationScene],
+    language: ExplanationLanguage | str,
+    style: ExplanationStyle | str,
+) -> tuple[tuple[str, ...], dict[str, tuple[NarrationSegment, ...]]]:
+    scene_ids = tuple(
+        f"scene-{index:04d}-{scene.operation}"
+        for index, scene in enumerate(scenes)
+    )
+    narration_by_scene: dict[str, tuple[NarrationSegment, ...]] = {}
+    for scene_id, scene in zip(scene_ids, scenes):
+        topic = _explanation_topic_for_scene(scene)
+        if topic is None:
+            continue
+        narration_by_scene[scene_id] = (
+            narration_segment_for_explanation(
+                topic,
+                expected_duration_seconds=1,
+                language=language,
+                style=style,
+            ),
+        )
+    return scene_ids, narration_by_scene
+
+
+async def _prepare_narration_timeline(
+    scenes: list[AnimationScene],
+    *,
+    config: VideoConfig,
+    language: ExplanationLanguage | str,
+    style: ExplanationStyle | str,
+    voice: str,
+    rate: str,
+    transition_duration_seconds: float,
+    output_directory: Path,
+) -> NarrationTimeline:
+    scene_ids, narration_by_scene = _narration_segments_for_scenes(
+        scenes, language, style
+    )
+    provider = EdgeTTSProvider()
+    for scene_index, scene_id in enumerate(scene_ids):
+        segments = narration_by_scene.get(scene_id, ())
+        if not segments:
+            continue
+        segment = segments[0]
+        audio_path = output_directory / f"narration-{scene_index:04d}.mp3"
+        await provider.synthesize(
+            SpeechRequest(segment.text, voice=voice, rate=rate),
+            audio_path,
+        )
+        measured_duration = measure_audio_duration(audio_path)
+        narration_by_scene[scene_id] = (
+            replace(
+                segment,
+                expected_duration_seconds=measured_duration,
+                audio_file=audio_path,
+            ),
+        )
+
+    animation_durations = tuple(
+        len(scene.frames) * config.repeated_frames / VIDEO_FPS
+        for scene in scenes
+    )
+    return build_narration_timeline(
+        scene_ids,
+        animation_durations,
+        narration_by_scene,
+        transition_duration_seconds=transition_duration_seconds,
+    )
+
+
 def _render_video_export(
     scenes: list[AnimationScene],
     source_code: str,
@@ -120,6 +245,7 @@ def _render_video_export(
     if not scenes:
         return
     st.subheader("Export lesson as MP4")
+    narration_enabled = st.checkbox("Include spoken narration", value=False)
     resolutions = {
         "480p · 854 × 480": (854, 480),
         "720p · 1280 × 720": (1280, 720),
@@ -165,6 +291,50 @@ def _render_video_export(
         options=tuple(subtitle_modes),
         index=0,
     )
+    narration_language = ExplanationLanguage.ENGLISH
+    narration_style = ExplanationStyle.NATIVE
+    narration_voice = "en-US-AriaNeural"
+    narration_rate = "+0%"
+    if narration_enabled:
+        narration_options = st.columns(4)
+        language_labels = {
+            "English": ExplanationLanguage.ENGLISH,
+            "Telugu": ExplanationLanguage.TELUGU,
+            "Hindi": ExplanationLanguage.HINDI,
+        }
+        selected_language = narration_options[0].selectbox(
+            "Narration language", tuple(language_labels)
+        )
+        narration_language = language_labels[selected_language]
+        narration_style = ExplanationStyle(
+            narration_options[1].selectbox(
+                "Explanation style",
+                tuple(style.value.title() for style in ExplanationStyle),
+                index=0,
+            ).lower()
+        )
+        voices = {
+            ExplanationLanguage.ENGLISH: (
+                "en-US-AriaNeural",
+                "en-US-GuyNeural",
+            ),
+            ExplanationLanguage.TELUGU: (
+                "te-IN-ShrutiNeural",
+                "te-IN-MohanNeural",
+            ),
+            ExplanationLanguage.HINDI: (
+                "hi-IN-SwaraNeural",
+                "hi-IN-MadhurNeural",
+            ),
+        }
+        narration_voice = narration_options[2].selectbox(
+            "Narration voice", voices[narration_language]
+        )
+        narration_rate = narration_options[3].select_slider(
+            "Speech rate",
+            options=("-15%", "-10%", "+0%", "+10%", "+15%"),
+            value="+0%",
+        )
     config = VideoConfig(
         resolution=resolutions[resolution],
         frame_duration=frame_duration,
@@ -174,7 +344,10 @@ def _render_video_export(
         subtitle_mode=subtitle_modes[subtitle_mode],
     )
     video_signature = hashlib.sha256(
-        f"{signature}:{source_code}:{config}".encode("utf-8")
+        (
+            f"{signature}:{source_code}:{config}:{narration_enabled}:"
+            f"{narration_language}:{narration_style}:{narration_voice}:{narration_rate}"
+        ).encode("utf-8")
     ).hexdigest()[:16]
     saved_video = st.session_state.get("video_export")
     if isinstance(saved_video, dict) and saved_video.get("signature") != video_signature:
@@ -185,7 +358,33 @@ def _render_video_export(
         progress = st.progress(0.0, text="Preparing video renderer...")
         try:
             with tempfile.TemporaryDirectory(prefix="pyspark-visual-teacher-") as directory:
-                output_path = Path(directory) / "lesson.mp4"
+                output_directory = Path(directory)
+                output_path = output_directory / "lesson.mp4"
+                narration_timeline = None
+                if narration_enabled:
+                    progress.progress(0.0, text="Synthesizing narration...")
+                    narration_timeline = asyncio.run(
+                        _prepare_narration_timeline(
+                            scenes,
+                            config=config,
+                            language=narration_language,
+                            style=narration_style,
+                            voice=narration_voice,
+                            rate=narration_rate,
+                            transition_duration_seconds=(
+                                config.transition_frame_count / VIDEO_FPS
+                            ),
+                            output_directory=output_directory,
+                        )
+                    )
+                    if not any(
+                        scene.segments for scene in narration_timeline.scenes
+                    ):
+                        narration_timeline = None
+                        st.info(
+                            "No curated narration is available for these "
+                            "transformations; exporting without spoken audio."
+                        )
                 result = render_video(
                     scenes,
                     output_path,
@@ -193,6 +392,7 @@ def _render_video_export(
                     source_code=source_code,
                     config=config,
                     final_dataframe=final_dataframe,
+                    narration_timeline=narration_timeline,
                     progress_callback=lambda completed, total: progress.progress(
                         completed / total,
                         text=f"Rendering animation frame {completed} of {total}...",
@@ -215,8 +415,17 @@ def _render_video_export(
             st.success(
                 f"MP4 ready · {result.duration_seconds:.1f} seconds · "
                 f"{len(video_bytes) / (1024 * 1024):.1f} MB. "
-                "The SRT file is available separately; no audio track is included."
+                + (
+                    "Spoken narration is included. "
+                    if narration_timeline is not None
+                    else "No audio track is included. "
+                )
+                + "The SRT file is available separately."
             )
+        except SpeechProviderError as error:
+            st.session_state.pop("video_export", None)
+            saved_video = None
+            st.error(f"Narration synthesis failed: {error}")
         except (OSError, VideoRenderError) as error:
             st.error(f"Video rendering failed: {error}")
 
