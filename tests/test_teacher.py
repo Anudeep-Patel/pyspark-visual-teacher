@@ -6,9 +6,84 @@ from pyspark_teacher.csv_io import parse_value, read_csv, rows_to_csv
 from pyspark_teacher.engine import execute_pipeline
 from pyspark_teacher.parser import PipelineError, parse_pipeline
 from pyspark_teacher.renderer import _operation_code_html, _struct_progress_html
+from streamlit.testing.v1 import AppTest
+
+
+def _render_scenes_in_streamlit(scenes):
+    from pyspark_teacher.renderer import render_scene
+
+    for scene in scenes:
+        for frame_index in range(len(scene.frames)):
+            render_scene(scene, frame_index)
 
 
 class PipelineTests(unittest.TestCase):
+    def test_all_supported_scene_frames_render_without_exceptions(self):
+        examples = (
+            (
+                'result = df.filter("score > 1")',
+                [{"score": 0}, {"score": 2}],
+                {},
+            ),
+            (
+                'result = df.groupBy("team").agg('
+                'F.collect_set("name").alias("names"),'
+                'F.collect_list("name").alias("all"),'
+                'F.max(F.struct("score", "name")).alias("best"))',
+                [
+                    {"team": "a", "name": "x", "score": 1},
+                    {"team": "a", "name": "x", "score": 2},
+                ],
+                {},
+            ),
+            (
+                'result = df.select(F.array_sort("values").alias("values"))',
+                [{"values": [2, 1]}],
+                {},
+            ),
+            (
+                'result = df.join(df2, on="id", how="left")',
+                [{"id": 1}],
+                {"df2": [{"id": 1, "name": "x"}]},
+            ),
+            (
+                'result = df.withColumn("rank", F.row_number().over('
+                'Window.partitionBy("team").orderBy("score")))',
+                [{"team": "a", "score": 1}],
+                {},
+            ),
+            (
+                'result = df.orderBy("score")',
+                [{"score": 2}, {"score": 1}],
+                {},
+            ),
+            (
+                'result = df.withColumn("next", F.col("score") + 1)',
+                [{"score": 1}],
+                {},
+            ),
+            (
+                'result = df.count()',
+                [{"score": 1}],
+                {},
+            ),
+        )
+        scenes = []
+        for code, rows, dataframes in examples:
+            pipeline = parse_pipeline(code)
+            result = execute_pipeline(pipeline, rows, dataframes)
+            scenes.extend(_build_scenes(result, pipeline))
+
+        app = AppTest.from_function(
+            _render_scenes_in_streamlit,
+            args=(scenes,),
+            default_timeout=30,
+        ).run()
+        self.assertEqual(
+            [exception.message for exception in app.exception],
+            [],
+        )
+
     def test_group_by_frames_accumulate_interleaved_identical_keys(self):
         rows = (
             {"player_id": 101, "row": 1},
