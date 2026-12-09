@@ -22,7 +22,11 @@ operation explanation. Previous/Next step through individual frames and cross
 transformation boundaries. Grouped rows accumulate by key; collection,
 duplicate-removal, struct comparison, and array-sort scenes use values from the
 engine's actual before/after DataFrames. The structured history can be
-downloaded as JSON, and the final output can be downloaded as CSV.
+downloaded as JSON, and the final output can be downloaded as CSV. Use
+**Export lesson as MP4** to render those same scene frames as an H.264 video.
+Resolution, frame duration, playback speed, and quality are configurable; MP4
+generation shows progress and the finished video can be downloaded. Videos
+include no audio track.
 
 ## Supported subset
 

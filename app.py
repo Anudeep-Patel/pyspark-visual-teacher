@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 import streamlit as st
@@ -18,6 +20,7 @@ from pyspark_teacher.renderer import (
     render_operation_code,
     render_scene,
 )
+from pyspark_teacher.video_renderer import VideoConfig, VideoRenderError, render_video
 
 SAMPLE_ROWS = [
     {"category": "fruit", "item": "pear", "score": 4},
@@ -105,6 +108,107 @@ def _render_walkthrough(result: ExecutionResult, pipeline: Pipeline) -> None:
     scenes = _build_scenes(result, pipeline)
 
     _render_player(scenes, pipeline.operations, signature)
+
+
+def _render_video_export(
+    scenes: list[AnimationScene],
+    source_code: str,
+    title: str,
+    signature: str,
+) -> None:
+    if not scenes:
+        return
+    st.subheader("Export lesson as MP4")
+    resolutions = {
+        "480p · 854 × 480": (854, 480),
+        "720p · 1280 × 720": (1280, 720),
+        "1080p · 1920 × 1080": (1920, 1080),
+    }
+    controls = st.columns(4)
+    resolution = controls[0].selectbox("Resolution", tuple(resolutions), index=1)
+    frame_duration = controls[1].select_slider(
+        "Frame duration",
+        options=(0.5, 0.75, 1.0, 1.5, 2.0),
+        value=0.75,
+        format_func=lambda value: f"{value:g} s",
+    )
+    playback_speed = controls[2].selectbox(
+        "Playback speed",
+        options=(0.5, 1.0, 1.5, 2.0),
+        index=1,
+        format_func=lambda value: f"{value:g}×",
+    )
+    quality = controls[3].selectbox(
+        "Video quality",
+        options=(18, 23, 28),
+        index=1,
+        format_func=lambda value: {
+            18: "High",
+            23: "Balanced",
+            28: "Smaller file",
+        }[value],
+    )
+    config = VideoConfig(
+        resolution=resolutions[resolution],
+        frame_duration=frame_duration,
+        playback_speed=playback_speed,
+        quality=quality,
+    )
+    video_signature = hashlib.sha256(
+        f"{signature}:{source_code}:{config}".encode("utf-8")
+    ).hexdigest()[:16]
+    saved_video = st.session_state.get("video_export")
+    if isinstance(saved_video, dict) and saved_video.get("signature") != video_signature:
+        st.session_state.pop("video_export", None)
+        saved_video = None
+
+    if st.button("Generate MP4", key=f"generate_video_{video_signature}"):
+        progress = st.progress(0.0, text="Preparing video renderer...")
+        try:
+            with tempfile.TemporaryDirectory(prefix="pyspark-visual-teacher-") as directory:
+                output_path = Path(directory) / "lesson.mp4"
+                result = render_video(
+                    scenes,
+                    output_path,
+                    title=title,
+                    source_code=source_code,
+                    config=config,
+                    progress_callback=lambda completed, total: progress.progress(
+                        completed / total,
+                        text=f"Rendering animation frame {completed} of {total}...",
+                    ),
+                )
+                if output_path.stat().st_size > 200 * 1024 * 1024:
+                    raise VideoRenderError(
+                        "The video exceeds the 200 MB download limit. "
+                        "Choose a lower resolution or shorter frame duration."
+                    )
+                video_bytes = output_path.read_bytes()
+            saved_video = {
+                "signature": video_signature,
+                "data": video_bytes,
+                "duration": result.duration_seconds,
+            }
+            st.session_state.video_export = saved_video
+            st.success(
+                f"MP4 ready · {result.duration_seconds:.1f} seconds · "
+                f"{len(video_bytes) / (1024 * 1024):.1f} MB. No audio track is included."
+            )
+        except (OSError, VideoRenderError) as error:
+            st.error(f"Video rendering failed: {error}")
+
+    if isinstance(saved_video, dict) and saved_video.get("signature") == video_signature:
+        _render_video_download(saved_video["data"], video_signature)
+
+
+def _render_video_download(video_bytes: bytes, signature: str) -> None:
+    st.download_button(
+        "Download MP4",
+        data=video_bytes,
+        file_name="pyspark-visual-lesson.mp4",
+        mime="video/mp4",
+        key=f"download_video_{signature}",
+    )
 
 
 def _update_player(action: str, signature: str, frame_counts: tuple[int, ...]) -> None:
@@ -302,6 +406,14 @@ def main() -> None:
         )
         st.subheader("Transformation walkthrough")
         _render_walkthrough(result, pipeline)
+        _render_video_export(
+            _build_scenes(result, pipeline),
+            code,
+            f"{pipeline.source_name} · PySpark visual lesson",
+            hashlib.sha256(
+                json.dumps(result.history, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()[:16],
+        )
         st.subheader("Final output")
         _show_rows(result.rows)
         if result.rows:
