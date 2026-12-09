@@ -1,5 +1,7 @@
+import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,8 +24,12 @@ from pyspark_teacher.video_renderer import (
     _code_tokens,
     _format_srt_timestamp,
     _iter_transition_frames,
+    _draw_subtitle,
     _render_summary_frame,
     _render_title_frame,
+    _subtitle_cues,
+    _subtitle_font_size,
+    _subtitle_pieces,
     _visible_columns,
     _visible_row_indices,
     render_video,
@@ -175,6 +181,131 @@ class VideoRendererTests(unittest.TestCase):
         self.assertEqual(rendered.transition_frames, 2 * self.config.transition_frame_count)
         self.assertGreater(self.output_path.stat().st_size, 0)
         self.assertTrue(rendered.subtitle_path.exists())
+
+    def test_subtitle_font_scales_and_burned_caption_uses_bottom_safe_area(self):
+        sizes = {
+            resolution: _subtitle_font_size(VideoConfig(resolution=resolution))
+            for resolution in ((854, 480), (1280, 720), (1920, 1080))
+        }
+        self.assertEqual(sizes[(1920, 1080)], 28)
+        self.assertEqual(sizes[(1280, 720)], 19)
+        self.assertEqual(sizes[(854, 480)], 13)
+
+        config = VideoConfig(resolution=(1920, 1080))
+        pieces = _subtitle_pieces(
+            "A long explanation should wrap safely over several lines without "
+            "producing oversized text. Captions need to stay readable throughout "
+            "the lesson and must never show an entire paragraph at once. "
+            "Additional details should appear in their own timed caption.",
+            config,
+        )
+        self.assertGreater(len(pieces), 1)
+        self.assertTrue(all(len(piece.splitlines()) <= 2 for piece in pieces))
+
+        image = Image.new("RGB", config.resolution, "#203040")
+        burned = _draw_subtitle(image.copy(), "Filter · Matches\nThe row is retained.")
+        changed = ImageChops.difference(image, burned).convert("L").point(
+            lambda value: 255 if value > 20 else 0
+        )
+        bounds = changed.getbbox()
+        self.assertIsNotNone(bounds)
+        left, top, right, bottom = bounds
+        self.assertGreater(top, config.resolution[1] * 0.8)
+        self.assertLessEqual(bottom, config.resolution[1])
+        self.assertLess(abs((left + right) / 2 - config.resolution[0] / 2), 20)
+
+    def test_embedded_burned_and_clean_subtitle_modes(self):
+        code = 'result = df.filter("score > 0")'
+        _, _, scenes = self._render_pipeline(code, [{"score": 1}, {"score": -1}])
+        embedded_path = self.output_path
+        burned_path = self.output_path.with_name("burned.mp4")
+        clean_path = self.output_path.with_name("clean.mp4")
+
+        rendered = render_video(
+            scenes,
+            embedded_path,
+            title="Filter lesson",
+            source_code=code,
+            config=self.config,
+        )
+        render_video(
+            scenes,
+            burned_path,
+            title="Filter lesson",
+            source_code=code,
+            config=replace(self.config, subtitle_mode="burned_in"),
+        )
+        clean = render_video(
+            scenes,
+            clean_path,
+            title="Filter lesson",
+            source_code=code,
+            config=replace(self.config, subtitle_mode="none"),
+        )
+
+        def has_subtitle_stream(path):
+            probe = subprocess.run(
+                [
+                    imageio_ffmpeg.get_ffmpeg_exe(),
+                    "-v",
+                    "error",
+                    "-i",
+                    str(path),
+                    "-map",
+                    "0:s:0",
+                    "-c:s",
+                    "copy",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            return probe.returncode == 0
+
+        self.assertTrue(has_subtitle_stream(embedded_path))
+        self.assertFalse(has_subtitle_stream(burned_path))
+        self.assertFalse(has_subtitle_stream(clean_path))
+        self.assertTrue(rendered.subtitle_path.is_file())
+        self.assertTrue(clean.subtitle_path.is_file())
+
+        def first_frame(path):
+            frames = imageio_ffmpeg.read_frames(str(path), pix_fmt="rgb24")
+            next(frames)
+            frame = next(frames)
+            frames.close()
+            return Image.frombytes("RGB", self.config.resolution, frame)
+
+        clean_frame = first_frame(clean_path)
+        burned_frame = first_frame(burned_path)
+        changed = ImageChops.difference(clean_frame, burned_frame).convert("L").point(
+            lambda value: 255 if value > 40 else 0
+        )
+        bottom_change = changed.crop(
+            (0, round(self.config.resolution[1] * 0.75), *self.config.resolution)
+        )
+        self.assertIsNotNone(bottom_change.getbbox())
+
+        subtitle_text = rendered.subtitle_path.read_text(encoding="utf-8")
+        blocks = subtitle_text.strip().split("\n\n")
+        self.assertTrue(
+            all(len(block.splitlines()[2:]) <= 2 for block in blocks)
+        )
+        first_scene_start = self.config.repeated_frames + self.config.transition_frame_count
+        first_scene_end = first_scene_start + len(scenes[0].frames) * self.config.repeated_frames
+        first_scene_cues = [
+            cue
+            for cue in _subtitle_cues(scenes, (), self.config)
+            if "filter ·" in cue.text.lower()
+        ]
+        self.assertTrue(first_scene_cues)
+        self.assertTrue(
+            all(
+                first_scene_start <= cue.start_frame < cue.end_frame <= first_scene_end
+                for cue in first_scene_cues
+            )
+        )
 
     def test_download_button_receives_mp4_bytes_and_mime_type(self):
         payload = b"\x00\x00\x00\x18ftypisom"

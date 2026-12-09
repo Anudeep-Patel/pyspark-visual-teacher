@@ -155,12 +155,23 @@ def _render_video_export(
         value=0.35,
         format_func=lambda value: "Off" if value == 0 else f"{value:g} s",
     )
+    subtitle_modes = {
+        "Embedded selectable subtitles": "embedded",
+        "Burned-in subtitles": "burned_in",
+        "No subtitles": "none",
+    }
+    subtitle_mode = st.selectbox(
+        "Subtitle mode",
+        options=tuple(subtitle_modes),
+        index=0,
+    )
     config = VideoConfig(
         resolution=resolutions[resolution],
         frame_duration=frame_duration,
         playback_speed=playback_speed,
         quality=quality,
         transition_duration=transition_duration,
+        subtitle_mode=subtitle_modes[subtitle_mode],
     )
     video_signature = hashlib.sha256(
         f"{signature}:{source_code}:{config}".encode("utf-8")
@@ -204,7 +215,7 @@ def _render_video_export(
             st.success(
                 f"MP4 ready · {result.duration_seconds:.1f} seconds · "
                 f"{len(video_bytes) / (1024 * 1024):.1f} MB. "
-                "An SRT subtitle file is included; no audio track is included."
+                "The SRT file is available separately; no audio track is included."
             )
         except (OSError, VideoRenderError) as error:
             st.error(f"Video rendering failed: {error}")

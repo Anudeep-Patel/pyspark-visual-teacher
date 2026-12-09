@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import math
 import re
+import subprocess
 import tempfile
 import token
 import tokenize
@@ -25,6 +26,7 @@ _BACKGROUND = "#0b1220"
 _PANEL = "#111827"
 _MUTED = "#94a3b8"
 _TEXT = "#f1f5f9"
+_SUBTITLE_SAFE_AREA = 86
 
 
 class VideoRenderError(RuntimeError):
@@ -38,6 +40,7 @@ class VideoConfig:
     playback_speed: float = 1.0
     quality: int = 23
     transition_duration: float = 0.35
+    subtitle_mode: str = "embedded"
 
     def validate(self) -> None:
         width, height = self.resolution
@@ -66,6 +69,8 @@ class VideoConfig:
             or not 0 <= self.transition_duration <= 2
         ):
             raise ValueError("Transition duration must be between 0 and 2 seconds.")
+        if self.subtitle_mode not in {"none", "embedded", "burned_in"}:
+            raise ValueError("Subtitle mode must be none, embedded, or burned_in.")
 
     @property
     def repeated_frames(self) -> int:
@@ -519,7 +524,7 @@ def render_animation_frame(
     )
 
     data_top = y(388)
-    data_bottom = height - y(34)
+    data_bottom = height - y(_SUBTITLE_SAFE_AREA)
     data_width = width - x(84)
     data_gap = x(16)
     columns = 3 if scene.operation == "join" else 2
@@ -612,7 +617,7 @@ def _render_title_frame(
     )
     _draw_code(
         draw,
-        (x(64), y(285), width - x(64), height - y(76)),
+        (x(64), y(285), width - x(64), height - y(_SUBTITLE_SAFE_AREA)),
         source_code,
         "",
         scale,
@@ -642,7 +647,12 @@ def _render_summary_frame(
         font=_font(max(10, round(17 * scale))),
         fill="#7dd3fc",
     )
-    panel = (x(54), y(162), width - x(54), height - y(44))
+    panel = (
+        x(54),
+        y(162),
+        width - x(54),
+        height - y(_SUBTITLE_SAFE_AREA),
+    )
     _draw_panel(draw, panel, "Final DataFrame", _font(max(10, round(17 * scale))))
     if not rows:
         draw.text(
@@ -743,26 +753,70 @@ def _subtitle_text(text: str) -> str:
     return "\n".join(line.strip() for line in text.splitlines() if line.strip())
 
 
+def _subtitle_font_size(config: VideoConfig) -> int:
+    width, height = config.resolution
+    scale = min(width / _CANVAS_WIDTH, height / _CANVAS_HEIGHT)
+    return max(12, round(19 * scale))
+
+
+def _subtitle_lines(text: str, config: VideoConfig) -> list[str]:
+    width, height = config.resolution
+    font = _font(_subtitle_font_size(config))
+    draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    return _wrap(draw, text, font, round(width * 0.9), 10_000)
+
+
+def _subtitle_pieces(text: str, config: VideoConfig) -> list[str]:
+    lines = _subtitle_lines(text, config)
+    return [
+        "\n".join(lines[index:index + 2])
+        for index in range(0, len(lines), 2)
+    ] or [text]
+
+
 def _subtitle_cues(
     scenes: Sequence[AnimationScene],
-    title: str,
     final_dataframe: Sequence[dict],
     config: VideoConfig,
 ) -> Iterator[_SubtitleCue]:
     yield _SubtitleCue(
         0,
         config.repeated_frames,
-        f"{title}\nInteractive PySpark visual lesson",
+        "Interactive PySpark visual lesson",
     )
     cursor = config.repeated_frames + config.transition_frame_count
     for scene_index, scene in enumerate(scenes):
+        run_start = cursor
+        run_end = cursor
+        previous_caption: str | None = None
+        previous_phase: str | None = None
+
+        def emit_caption(caption: str, start: int, end: int) -> Iterator[_SubtitleCue]:
+            pieces = _subtitle_pieces(caption, config)
+            for index, piece in enumerate(pieces):
+                piece_start = start + (end - start) * index // len(pieces)
+                piece_end = start + (end - start) * (index + 1) // len(pieces)
+                if piece_end > piece_start:
+                    yield _SubtitleCue(piece_start, piece_end, piece)
+
         for frame in scene.frames:
             caption = _subtitle_text(
-                f"{scene.operation} · {frame.phase}\n"
-                f"{scene.explanation} {frame.explanation}"
+                f"{scene.operation} · {frame.phase}: {frame.explanation}"
             )
-            yield _SubtitleCue(cursor, cursor + config.repeated_frames, caption)
-            cursor += config.repeated_frames
+            frame_end = cursor + config.repeated_frames
+            if previous_caption is None:
+                previous_caption = caption
+                previous_phase = frame.phase
+                run_start = cursor
+            elif frame.phase != previous_phase:
+                yield from emit_caption(previous_caption, run_start, cursor)
+                previous_caption = caption
+                previous_phase = frame.phase
+                run_start = cursor
+            cursor = frame_end
+            run_end = cursor
+        if previous_caption is not None:
+            yield from emit_caption(previous_caption, run_start, run_end)
         if scene_index + 1 < len(scenes):
             cursor += config.transition_frame_count
     cursor += config.transition_frame_count
@@ -773,6 +827,93 @@ def _subtitle_cues(
         f"Lesson complete\nFinal DataFrame: {len(final_dataframe)} rows, "
         f"{column_count} columns",
     )
+
+
+def _draw_subtitle(image: Image.Image, text: str) -> Image.Image:
+    width, height = image.size
+    scale = min(width / _CANVAS_WIDTH, height / _CANVAS_HEIGHT)
+    font = _font(_subtitle_font_size(VideoConfig(resolution=image.size)))
+    draw = ImageDraw.Draw(image, "RGBA")
+    lines = text.splitlines()
+    line_height = max(1, round(25 * scale))
+    padding_x = max(6, round(14 * scale))
+    padding_y = max(4, round(9 * scale))
+    text_width = max(
+        (draw.textbbox((0, 0), line, font=font)[2] for line in lines),
+        default=0,
+    )
+    box_width = min(width - 2 * padding_x, text_width + 2 * padding_x)
+    box_height = line_height * len(lines) + 2 * padding_y
+    left = (width - box_width) // 2
+    top = height - round(12 * scale) - box_height
+    draw.rounded_rectangle(
+        (left, top, left + box_width, top + box_height),
+        radius=max(3, round(8 * scale)),
+        fill=(4, 10, 20, 175),
+    )
+    text_y = top + padding_y
+    for line in lines:
+        line_width = draw.textbbox((0, 0), line, font=font)[2]
+        draw.text(
+            ((width - line_width) // 2, text_y),
+            line,
+            font=font,
+            fill=(255, 255, 255, 255),
+        )
+        text_y += line_height
+    return image
+
+
+def _embed_subtitles(video_path: Path, subtitle_path: Path) -> None:
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=video_path.parent,
+            prefix=f".{video_path.stem}.",
+            suffix=".mux.mp4",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+        try:
+            subprocess.run(
+                [
+                    imageio_ffmpeg.get_ffmpeg_exe(),
+                    "-y",
+                    "-i",
+                    str(video_path),
+                    "-i",
+                    str(subtitle_path),
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:0",
+                    "-c:v",
+                    "copy",
+                    "-c:s",
+                    "mov_text",
+                    "-metadata:s:0",
+                    "language=eng",
+                    "-disposition:s:0",
+                    "default",
+                    "-movflags",
+                    "+faststart",
+                    str(temporary_path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as error:
+            details = error.stderr.strip() if error.stderr else str(error)
+            raise VideoRenderError(
+                f"Could not embed selectable subtitles: {details[-2000:]}"
+            ) from error
+        if not temporary_path.is_file() or temporary_path.stat().st_size == 0:
+            raise VideoRenderError("FFmpeg produced an empty subtitled MP4.")
+        temporary_path.replace(video_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 def _write_srt(path: Path, cues: Iterator[_SubtitleCue]) -> None:
@@ -833,9 +974,10 @@ def render_video(
     encoded_frames = (
         (animation_frames + 2) * config.repeated_frames + transition_frames
     )
-    cues = _subtitle_cues(scenes, title, final_rows, config)
+    cues = tuple(_subtitle_cues(scenes, final_rows, config))
     writer = None
     completed_frames = 0
+    cue_index = 0
     try:
         writer = imageio_ffmpeg.write_frames(
             str(destination),
@@ -859,7 +1001,19 @@ def render_video(
         writer.send(None)
 
         def send_frame(pixels: bytes) -> None:
-            nonlocal completed_frames
+            nonlocal completed_frames, cue_index
+            if config.subtitle_mode == "burned_in":
+                while (
+                    cue_index < len(cues)
+                    and cues[cue_index].end_frame <= completed_frames
+                ):
+                    cue_index += 1
+                if (
+                    cue_index < len(cues)
+                    and cues[cue_index].start_frame <= completed_frames
+                ):
+                    image = Image.frombytes("RGB", config.resolution, pixels)
+                    pixels = _draw_subtitle(image, cues[cue_index].text).tobytes()
             writer.send(pixels)
             completed_frames += 1
 
@@ -910,7 +1064,9 @@ def render_video(
         writer = None
         if not destination.is_file() or destination.stat().st_size == 0:
             raise VideoRenderError("The MP4 encoder produced an empty output file.")
-        _write_srt(subtitle_path, cues)
+        _write_srt(subtitle_path, iter(cues))
+        if config.subtitle_mode == "embedded":
+            _embed_subtitles(destination, subtitle_path)
     except Exception as error:
         if writer is not None:
             try:

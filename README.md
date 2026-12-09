@@ -30,8 +30,8 @@ downloaded as JSON, and the final output can be downloaded as CSV.
    keep the built-in sample). For a join, upload the second input CSV too.
 2. Under **Export lesson as MP4**, select a 16:9 resolution (480p, 720p, or
    1080p), the duration of each animation state, playback speed, H.264 quality,
-   and scene transition duration. Set the transition to **Off** to disable
-   cross-fades.
+   scene transition duration, and subtitle mode. Embedded selectable subtitles
+   are enabled by default; burned-in and clean-video modes are also available.
 3. Select **Generate MP4** and follow the progress indicator. The exported
    video contains an introductory title, the existing history-backed
    `AnimationScene` frames, transitions between scenes, and a final DataFrame
@@ -40,7 +40,7 @@ downloaded as JSON, and the final output can be downloaded as CSV.
    Active transformation source lines use syntax colors and a highlighted
    operation.
 4. Download the MP4 and its accompanying SRT subtitles separately. Subtitle
-   cues are timed to the intro, each scene explanation, and the final summary.
+   cues are concise, limited to two lines, and timed within their scene.
    Both downloads are available after rendering; changing lesson data or
    export settings requires generating a new video.
 
