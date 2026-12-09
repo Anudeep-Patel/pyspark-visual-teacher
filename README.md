@@ -50,6 +50,44 @@ temporary files are removed when rendering fails. Videos have no audio or
 narration. Playback speed changes the duration of animation states and
 transitions; the rendered duration also includes the title and summary cards.
 
+## Narration architecture (Phase 5.1)
+
+`pyspark_teacher.narration` defines provider-neutral speech requests, narration
+segments, caption cues, and a shared `NarrationTimeline`. `build_narration_timeline`
+associates segments with stable scene identifiers without changing
+`AnimationScene` or creating another animation engine. Segment audio paths are
+optional so the timeline can be planned before synthesis. Caption times are
+relative to their segment; `NarratedScene.caption_cues()` resolves them to
+timeline times.
+
+The timeline planner sets each scene duration to the longer of its animation
+duration and its narration track (including configured pauses), then places the
+next scene after that duration and its transition. The interactive player and
+MP4 renderer should consume this same plan in a later integration milestone.
+Currently they have independent timing: the browser advances frames at about
+0.8 seconds per frame divided by playback speed, while MP4 timing comes from
+encoded frame repeats and transitions. Phase 5.2 must replace those separate
+advance calculations with timeline lookups; this phase does not change player,
+video, or subtitle behavior.
+
+The async `SpeechProvider` protocol accepts a `SpeechRequest` with voice, rate,
+and pitch settings and writes audio to a caller-provided path. Providers should
+raise `SpeechProviderUnavailable` for connectivity/service failures and
+`SpeechProviderError` for other synthesis failures. The caller will own
+temporary-directory lifetime and clean up audio after export. No provider or
+TTS dependency is installed in this phase.
+
+[Edge TTS](https://github.com/rany2/edge-tts) is a candidate initial adapter:
+its project describes online neural voice synthesis, MP3 output, voice
+selection, adjustable rate and pitch, and no API key requirement. It requires
+internet access, so later integration must handle unavailable service without
+blocking the visual lesson. It is not currently an application dependency;
+review its GPL-3.0 license and service terms before adopting it. Narration
+content should explain the current visual state (group membership, duplicate
+elimination, array sorting, or struct comparisons) and avoid repeating intro,
+transformation-summary, and final-summary text. Avoid sending user data to the
+remote speech service in generated narration.
+
 ## Supported subset
 
 - Transformations: `select`, `filter`, `where`, `withColumn`, `groupBy`,
