@@ -1,5 +1,9 @@
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from edge_tts.exceptions import NoAudioReceived
 
 from pyspark_teacher.explanations import (
     ExplanationLanguage,
@@ -13,8 +17,11 @@ from pyspark_teacher.narration import (
     CaptionCue,
     NarrationSegment,
     SpeechRequest,
+    SpeechProviderError,
+    SpeechProviderUnavailable,
     build_narration_timeline,
 )
+from pyspark_teacher.edge_tts_provider import EdgeTTSProvider
 
 
 class NarrationTimelineTests(unittest.TestCase):
@@ -129,6 +136,126 @@ class NarrationTimelineTests(unittest.TestCase):
         self.assertEqual(request.pitch, "-2Hz")
         with self.assertRaisesRegex(ValueError, "voice cannot be empty"):
             SpeechRequest("Hello", voice=" ")
+
+
+class EdgeTTSProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_synthesizes_mp3_with_request_voice_rate_and_pitch(self):
+        request = SpeechRequest(
+            "తెలుగు narration",
+            voice="te-IN-ShrutiNeural",
+            rate="+10%",
+            pitch="-2Hz",
+        )
+        with TemporaryDirectory() as directory:
+            output_path = Path(directory) / "nested" / "narration.mp3"
+
+            class FakeCommunicate:
+                def __init__(self, text, voice, *, rate, pitch):
+                    self.arguments = (text, voice, rate, pitch)
+
+                async def save(self, path):
+                    Path(path).write_bytes(b"mock mp3 data")
+
+            with patch(
+                "pyspark_teacher.edge_tts_provider.edge_tts.Communicate",
+                side_effect=FakeCommunicate,
+            ) as communicate:
+                result = await EdgeTTSProvider().synthesize(request, output_path)
+
+            self.assertEqual(result, output_path)
+            self.assertEqual(output_path.read_bytes(), b"mock mp3 data")
+            self.assertEqual(
+                communicate.call_args.args,
+                ("తెలుగు narration", "te-IN-ShrutiNeural"),
+            )
+            self.assertEqual(
+                communicate.call_args.kwargs,
+                {"rate": "+10%", "pitch": "-2Hz"},
+            )
+            self.assertEqual(list(output_path.parent.iterdir()), [output_path])
+
+    async def test_synthesis_failure_is_reported_and_partial_file_removed(self):
+        with TemporaryDirectory() as directory:
+            output_path = Path(directory) / "narration.mp3"
+
+            class FailingCommunicate:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                async def save(self, path):
+                    Path(path).write_bytes(b"incomplete")
+                    raise OSError("service disconnected")
+
+            with patch(
+                "pyspark_teacher.edge_tts_provider.edge_tts.Communicate",
+                FailingCommunicate,
+            ):
+                with self.assertRaisesRegex(
+                    SpeechProviderError,
+                    "Edge TTS synthesis failed: service disconnected",
+                ):
+                    await EdgeTTSProvider().synthesize(
+                        SpeechRequest("Hello"), output_path
+                    )
+
+            self.assertFalse(output_path.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    async def test_empty_synthesis_result_is_reported_and_removed(self):
+        with TemporaryDirectory() as directory:
+            output_path = Path(directory) / "narration.mp3"
+
+            class EmptyCommunicate:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                async def save(self, path):
+                    Path(path).write_bytes(b"")
+
+            with patch(
+                "pyspark_teacher.edge_tts_provider.edge_tts.Communicate",
+                EmptyCommunicate,
+            ):
+                with self.assertRaisesRegex(
+                    SpeechProviderError,
+                    "Edge TTS produced an empty MP3 file",
+                ):
+                    await EdgeTTSProvider().synthesize(
+                        SpeechRequest("Hello"), output_path
+                    )
+
+            self.assertFalse(output_path.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    async def test_service_unavailable_error_uses_provider_unavailable_contract(self):
+        with TemporaryDirectory() as directory:
+            output_path = Path(directory) / "narration.mp3"
+
+            class UnavailableCommunicate:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                async def save(self, path):
+                    raise NoAudioReceived("no audio received")
+
+            with patch(
+                "pyspark_teacher.edge_tts_provider.edge_tts.Communicate",
+                UnavailableCommunicate,
+            ):
+                with self.assertRaisesRegex(
+                    SpeechProviderUnavailable,
+                    "Edge TTS service is unavailable: no audio received",
+                ):
+                    await EdgeTTSProvider().synthesize(
+                        SpeechRequest("Hello"), output_path
+                    )
+
+            self.assertFalse(output_path.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    async def test_empty_narration_is_rejected_before_provider_call(self):
+        with self.assertRaisesRegex(ValueError, "Speech request text cannot be empty"):
+            SpeechRequest(" ")
 
 
 class MultilingualExplanationTests(unittest.TestCase):

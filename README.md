@@ -71,22 +71,24 @@ advance calculations with timeline lookups; this phase does not change player,
 video, or subtitle behavior.
 
 The async `SpeechProvider` protocol accepts a `SpeechRequest` with voice, rate,
-and pitch settings and writes audio to a caller-provided path. Providers should
-raise `SpeechProviderUnavailable` for connectivity/service failures and
-`SpeechProviderError` for other synthesis failures. The caller will own
-temporary-directory lifetime and clean up audio after export. No provider or
-TTS dependency is installed in this phase.
+and pitch settings and writes audio to a caller-provided path.
+`pyspark_teacher.edge_tts_provider.EdgeTTSProvider` implements this contract
+with the `edge-tts` package and generates MP3 audio. Configure a compatible Edge
+voice in the request for English (`en-*`), Telugu (`te-IN`), or Hindi
+(`hi-IN`). The adapter writes to a temporary file and only publishes the
+requested output file after synthesis completes successfully.
 
-[Edge TTS](https://github.com/rany2/edge-tts) is a candidate initial adapter:
-its project describes online neural voice synthesis, MP3 output, voice
-selection, adjustable rate and pitch, and no API key requirement. It requires
-internet access, so later integration must handle unavailable service without
-blocking the visual lesson. It is not currently an application dependency;
-review its GPL-3.0 license and service terms before adopting it. Narration
-content should explain the current visual state (group membership, duplicate
-elimination, array sorting, or struct comparisons) and avoid repeating intro,
-transformation-summary, and final-summary text. Avoid sending user data to the
-remote speech service in generated narration.
+Edge TTS uses an online Microsoft speech service and requires internet access.
+The `edge-tts` Python package is licensed under GPL-3.0; review that license
+and the service terms when adopting the dependency. No claims are made here
+about commercial usage rights. Connectivity and service interruptions raise
+`SpeechProviderUnavailable`; other synthesis failures raise
+`SpeechProviderError`. Narration content should explain the current visual
+state (group membership, duplicate elimination, array sorting, or struct
+comparisons) and avoid repeating intro, transformation-summary, and
+final-summary text. Only the supplied narration text should be sent to the
+speech service; do not send PySpark code, DataFrame contents, or user sample
+data.
 
 `pyspark_teacher.explanations` adds curated deterministic templates for
 animation events. `ExplanationSettings` keeps locale (`en-US`, `te-IN`, or
