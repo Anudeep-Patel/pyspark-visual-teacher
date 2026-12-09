@@ -73,7 +73,7 @@ def _row_cards(
     st.markdown("".join(cards), unsafe_allow_html=True)
 
 
-def _render_struct_progress(progress: StructProgress) -> None:
+def _struct_progress_html(progress: StructProgress) -> str:
     best = (
         "No previous value; this candidate initializes the maximum."
         if progress.best_values is None
@@ -89,15 +89,54 @@ def _render_struct_progress(progress: StructProgress) -> None:
         comparison = "current maximum is greater"
     else:
         comparison = "values are equal"
-    st.markdown(
+    field_comparisons = "".join(
+        "<div class='visual-struct-field'><strong>"
+        f"{html.escape(field.column)}</strong>: current "
+        f"{html.escape(_display_value(field.current_value))} vs candidate "
+        f"{html.escape(_display_value(field.candidate_value))} · "
+        f"{'candidate is greater' if field.comparison > 0 else 'current is greater' if field.comparison < 0 else 'equal'}"
+        "</div>"
+        for field in progress.field_comparisons
+    ) or "<div class='visual-struct-field'>First struct establishes the current maximum.</div>"
+    return (
         "<div class='visual-group'><strong>Lexicographic struct comparison</strong>"
         f"<div>Current maximum: {html.escape(best)}</div>"
         f"<div>Candidate: {html.escape(candidate)} · {html.escape(comparison)}</div>"
-        f"<div>Selected: {html.escape(selected)}</div>"
+        f"{field_comparisons}"
+        f"<div><strong>Selected maximum:</strong> {html.escape(selected)}</div>"
         "<small>Fields are compared left to right; null is lower than a non-null value.</small>"
-        "</div>",
-        unsafe_allow_html=True,
+        "</div>"
     )
+
+
+def _operation_code_html(operations: tuple[str, ...], active_index: int) -> str:
+    lines = "".join(
+        "<div class='visual-code-line"
+        f"{' active' if index == active_index else ''}'>"
+        f"<span class='visual-code-number'>{index + 1:02}</span>"
+        f"<code>{html.escape(source)}</code></div>"
+        for index, source in enumerate(operations)
+    )
+    return (
+        "<style>"
+        ".visual-code { background:#0b1220; border:1px solid #293548; border-radius:8px;"
+        "padding:8px; overflow-x:auto; }"
+        ".visual-code-line { display:flex; gap:12px; padding:5px 8px; color:#cbd5e1;"
+        "white-space:pre; border-left:3px solid transparent; }"
+        ".visual-code-line.active { background:#143047; border-left-color:#38bdf8;"
+        "color:#f8fafc; }"
+        ".visual-code-number { color:#64748b; user-select:none; }"
+        ".visual-code-line.active .visual-code-number { color:#7dd3fc; }"
+        ".visual-code-line code { color:inherit; }"
+        ".visual-struct-field { padding-left:10px; font-size:.9rem; }"
+        "</style>"
+        f"<div class='visual-code'>{lines}</div>"
+    )
+
+
+def render_operation_code(operations: tuple[str, ...], active_index: int) -> None:
+    """Render operation source with the currently animated operation highlighted."""
+    st.html(_operation_code_html(operations, active_index))
 
 
 def render_scene(scene: AnimationScene, frame_index: int) -> None:
@@ -156,7 +195,7 @@ def render_scene(scene: AnimationScene, frame_index: int) -> None:
             unsafe_allow_html=True,
         )
     if frame.struct_progress is not None:
-        _render_struct_progress(frame.struct_progress)
+        st.html(_struct_progress_html(frame.struct_progress))
     if frame.groups:
         group_cards = []
         for group in frame.groups:

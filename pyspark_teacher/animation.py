@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
-from .engine import _compare_structs, _sort_rows
+from .engine import _compare_structs, _spark_compare_values, _sort_rows
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,14 @@ class ArrayProgress:
 
 
 @dataclass(frozen=True)
+class StructFieldComparison:
+    column: str
+    current_value: Any
+    candidate_value: Any
+    comparison: int
+
+
+@dataclass(frozen=True)
 class StructProgress:
     columns: tuple[str, ...]
     candidate_values: tuple[Any, ...]
@@ -35,6 +43,7 @@ class StructProgress:
     selected_values: tuple[Any, ...]
     candidate_index: int
     selected_index: int
+    field_comparisons: tuple[StructFieldComparison, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -364,11 +373,24 @@ def _aggregate_frames(
                 best_values: tuple[Any, ...] | None = None
                 for candidate_index in input_indices:
                     candidate = tuple(inputs[candidate_index].get(name) for name in column_names)
-                    comparison = (
-                        _compare_structs(candidate, best_values)
-                        if best_values is not None else None
-                    )
                     previous_best = best_values
+                    field_comparisons: list[StructFieldComparison] = []
+                    comparison: int | None = None
+                    if previous_best is not None:
+                        for name, current_value, candidate_value in zip(
+                            column_names, previous_best, candidate
+                        ):
+                            field_comparison = _spark_compare_values(
+                                candidate_value, current_value
+                            )
+                            field_comparisons.append(StructFieldComparison(
+                                name, current_value, candidate_value, field_comparison
+                            ))
+                            if field_comparison:
+                                comparison = field_comparison
+                                break
+                        if comparison is None:
+                            comparison = _compare_structs(candidate, previous_best)
                     if best_values is None or comparison > 0:
                         best_values = candidate
                         best_index = candidate_index
@@ -392,6 +414,7 @@ def _aggregate_frames(
                             selected_values=best_values or (),
                             candidate_index=candidate_index,
                             selected_index=best_index if best_index is not None else candidate_index,
+                            field_comparisons=tuple(field_comparisons),
                         ),
                     ))
                 output_index = matching_outputs[0]
@@ -411,10 +434,14 @@ def _aggregate_frames(
                     generated_output=(output_index,),
                     groups=group_view,
                     struct_progress=StructProgress(
-                        column_names, selected_values, best_values, 0,
+                        column_names, selected_values, selected_values, 0,
                         selected_values,
                         best_index if best_index is not None else input_indices[0],
                         best_index if best_index is not None else input_indices[0],
+                        tuple(
+                            StructFieldComparison(name, value, value, 0)
+                            for name, value in zip(column_names, selected_values)
+                        ),
                     ),
                 ))
                 continue

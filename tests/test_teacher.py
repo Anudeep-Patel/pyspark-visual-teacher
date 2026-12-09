@@ -1,13 +1,104 @@
 import unittest
 
-from app import _build_scenes
+from app import _build_scenes, _player_refresh_interval
 from pyspark_teacher.animation import build_scene
 from pyspark_teacher.csv_io import parse_value, read_csv, rows_to_csv
 from pyspark_teacher.engine import execute_pipeline
 from pyspark_teacher.parser import PipelineError, parse_pipeline
+from pyspark_teacher.renderer import _operation_code_html, _struct_progress_html
 
 
 class PipelineTests(unittest.TestCase):
+    def test_group_by_frames_accumulate_interleaved_identical_keys(self):
+        rows = (
+            {"player_id": 101, "row": 1},
+            {"player_id": 101, "row": 2},
+            {"player_id": 102, "row": 3},
+            {"player_id": 101, "row": 4},
+        )
+        scene = build_scene(rows, "groupBy", ("player_id",), rows, "Group players.")
+        group_states = [
+            tuple((group.label, group.indices) for group in frame.groups)
+            for frame in scene.frames[1:]
+        ]
+        self.assertEqual(
+            group_states,
+            [
+                (("player_id=101", (0,)),),
+                (("player_id=101", (0, 1)),),
+                (("player_id=101", (0, 1)), ("player_id=102", (2,))),
+                (("player_id=101", (0, 1, 3)), ("player_id=102", (2,))),
+            ],
+        )
+
+    def test_struct_comparison_includes_field_details_and_active_code_highlight(self):
+        pipeline = parse_pipeline(
+            'result = df.groupBy("team").agg('
+            'F.max(F.struct("score", "name")).alias("best"))'
+        )
+        result = execute_pipeline(
+            pipeline,
+            [
+                {"team": "red", "score": None, "name": "Zoe"},
+                {"team": "red", "score": 1, "name": "Amy"},
+                {"team": "red", "score": 1, "name": None},
+            ],
+        )
+        step = result.steps[-1]
+        scene = build_scene(
+            step.before,
+            step.operation,
+            {
+                "aggregates": pipeline.operations[-1].arguments,
+                "group_columns": pipeline.operations[0].arguments,
+            },
+            step.after,
+            step.explanation,
+        )
+        compared = [
+            frame for frame in scene.frames if frame.phase == "Comparing structs"
+        ][2].struct_progress
+        self.assertEqual(
+            [
+                (
+                    field.column,
+                    field.current_value,
+                    field.candidate_value,
+                    field.comparison,
+                )
+                for field in compared.field_comparisons
+            ],
+            [("score", 1, 1, 0), ("name", "Amy", None, -1)],
+        )
+        comparison_html = _struct_progress_html(compared)
+        self.assertIn("Current maximum:", comparison_html)
+        self.assertIn("Candidate:", comparison_html)
+        self.assertIn("score", comparison_html)
+        self.assertIn("name", comparison_html)
+        self.assertIn("Selected maximum:", comparison_html)
+
+        code_html = _operation_code_html(
+            tuple(operation.source_code or operation.name for operation in pipeline.operations),
+            active_index=1,
+        )
+        self.assertIn("class='visual-code-line active'", code_html)
+        self.assertIn("groupBy", code_html)
+        self.assertIn("agg", code_html)
+
+    def test_player_fragment_only_schedules_refresh_while_playing(self):
+        self.assertIsNone(_player_refresh_interval(
+            {"signature": "current", "playing": False}, "current"
+        ))
+        self.assertIsNone(_player_refresh_interval(
+            {"signature": "other", "playing": True}, "current"
+        ))
+        self.assertEqual(
+            _player_refresh_interval(
+                {"signature": "current", "playing": True}, "current"
+            ),
+            0.2,
+        )
+
     def test_dim_player_dataframe_pipeline_builds_actual_operation_scenes(self):
         pipeline = parse_pipeline(
             '''result = (
