@@ -15,9 +15,11 @@ streamlit run app.py
 
 Paste a PySpark DataFrame chain into the sidebar, then optionally upload an
 input CSV, a second CSV for a join, and an expected output CSV. Without an input
-file, the app uses a built-in example. The walkthrough shows the input and
-result rows for every parsed operation. The structured history can be downloaded
-as JSON, and the final output can be downloaded as CSV.
+file, the app uses a built-in example. The interactive walkthrough animates
+history-backed scenes for each operation, with Play/Pause, Previous/Next,
+Replay, playback speed, scene progress, highlighted source code, and an
+operation explanation. The structured history can be downloaded as JSON, and
+the final output can be downloaded as CSV.
 
 ## Supported subset
 

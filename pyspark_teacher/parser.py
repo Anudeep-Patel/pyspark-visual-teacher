@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -52,6 +52,7 @@ class WindowSpec:
 class Operation:
     name: str
     arguments: Any
+    source_code: str | None = field(default=None, compare=False, repr=False)
 
     @property
     def category(self) -> str:
@@ -470,13 +471,31 @@ def _parse_string_filter(node: ast.AST) -> ColumnExpression:
     raise PipelineError("String filters support bare-column comparisons joined with and/or.")
 
 
-def _pipeline_from_expression(node: ast.AST, variables: dict[str, Pipeline] | None = None) -> Pipeline:
+def _call_source(source: str, node: ast.Call) -> str:
+    if not isinstance(node.func, ast.Attribute):
+        return ast.get_source_segment(source, node) or ""
+    encoded = source.encode("utf-8")
+    parent = node.func.value
+    start = sum(len(line.encode("utf-8")) for line in source.splitlines(keepends=True)[:parent.end_lineno - 1])
+    start += parent.end_col_offset
+    end = sum(len(line.encode("utf-8")) for line in source.splitlines(keepends=True)[:node.end_lineno - 1])
+    end += node.end_col_offset
+    invocation = encoded[start:end].decode("utf-8")
+    method_position = invocation.find(node.func.attr)
+    return invocation[method_position:] if method_position >= 0 else invocation
+
+
+def _pipeline_from_expression(
+    node: ast.AST,
+    variables: dict[str, Pipeline] | None = None,
+    source: str = "",
+) -> Pipeline:
     if isinstance(node, ast.Name):
         return (variables or {}).get(node.id, Pipeline(node.id, ()))
     if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
         raise PipelineError("Expected a dataframe variable followed by supported transformations.")
 
-    parent = _pipeline_from_expression(node.func.value, variables)
+    parent = _pipeline_from_expression(node.func.value, variables, source)
     method = node.func.attr
     if method not in SUPPORTED_METHODS:
         raise PipelineError(f"Unsupported dataframe transformation: {method}")
@@ -572,7 +591,10 @@ def _pipeline_from_expression(node: ast.AST, variables: dict[str, Pipeline] | No
             arguments = None
         operation_name = method
 
-    return Pipeline(parent.source_name, parent.operations + (Operation(operation_name, arguments),))
+    return Pipeline(
+        parent.source_name,
+        parent.operations + (Operation(operation_name, arguments, _call_source(source, node)),),
+    )
 
 
 def parse_pipeline(code: str) -> Pipeline:
@@ -597,7 +619,7 @@ def parse_pipeline(code: str) -> Pipeline:
         else:
             continue
         try:
-            pipeline = _pipeline_from_expression(candidate, variables)
+            pipeline = _pipeline_from_expression(candidate, variables, code)
         except PipelineError as error:
             methods = SUPPORTED_METHODS | {"sample", "drop", "rename", "distinct", "limit"}
             if str(error).startswith("Unsupported dataframe transformation:") or any(

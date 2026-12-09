@@ -1,11 +1,201 @@
 import unittest
 
+from pyspark_teacher.animation import build_scene
 from pyspark_teacher.csv_io import parse_value, read_csv, rows_to_csv
 from pyspark_teacher.engine import execute_pipeline
 from pyspark_teacher.parser import PipelineError, parse_pipeline
 
 
 class PipelineTests(unittest.TestCase):
+    def test_filter_scene_marks_kept_and_discarded_source_rows(self):
+        pipeline = parse_pipeline('result = df.filter(F.col("score") >= 4)')
+        result = execute_pipeline(
+            pipeline,
+            [{"score": 2}, {"score": 4}, {"score": 7}],
+        )
+        step = result.steps[0]
+        scene = build_scene(
+            step.before, step.operation, pipeline.operations[0].arguments, step.after, step.explanation
+        )
+        discarded = next(frame for frame in scene.frames if frame.phase == "Discarded")
+        matching = [frame for frame in scene.frames if frame.phase == "Matches"]
+        self.assertEqual(discarded.discarded_input, (0,))
+        self.assertEqual([frame.output_indices for frame in matching], [(0,), (1,)])
+
+    def test_group_and_aggregate_scenes_animate_actual_groups_and_duplicates(self):
+        pipeline = parse_pipeline(
+            'result = df.groupBy("team").agg('
+            'F.collect_set("item").alias("unique"),'
+            'F.collect_list("item").alias("all_items"))'
+        )
+        result = execute_pipeline(
+            pipeline,
+            [
+                {"team": "red", "item": "pear"},
+                {"team": "red", "item": "pear"},
+                {"team": "blue", "item": "plum"},
+            ],
+        )
+        group_step, aggregate_step = result.steps
+        group_scene = build_scene(
+            group_step.before,
+            group_step.operation,
+            pipeline.operations[0].arguments,
+            group_step.after,
+            group_step.explanation,
+        )
+        red_assignment = next(
+            frame for frame in group_scene.frames
+            if frame.highlighted_input == (1,)
+        )
+        self.assertEqual(red_assignment.groups[0].label, "team='red'")
+
+        aggregate_scene = build_scene(
+            aggregate_step.before,
+            aggregate_step.operation,
+            {
+                "aggregates": pipeline.operations[1].arguments,
+                "group_columns": pipeline.operations[0].arguments,
+            },
+            aggregate_step.after,
+            aggregate_step.explanation,
+        )
+        dedupe_frame = next(
+            frame for frame in aggregate_scene.frames if frame.phase == "Removing duplicates"
+        )
+        self.assertEqual(dedupe_frame.duplicate_input, (1,))
+        collect_frame = next(
+            frame for frame in aggregate_scene.frames if frame.phase == "Collecting values"
+        )
+        self.assertEqual(collect_frame.input_indices, (0, 1))
+        self.assertEqual(aggregate_scene.output_dataframe[0]["all_items"], ["pear", "pear"])
+
+    def test_array_sort_scene_uses_source_and_result_elements(self):
+        pipeline = parse_pipeline(
+            'result = df.select(F.array_sort("values").alias("sorted"))'
+        )
+        result = execute_pipeline(pipeline, [{"values": [3, 1, 2]}])
+        step = result.steps[0]
+        scene = build_scene(
+            step.before, step.operation, pipeline.operations[0].arguments, step.after, step.explanation
+        )
+        progress = scene.frames[-1].array_progress
+        self.assertEqual(progress.input_values, (3, 1, 2))
+        self.assertEqual(progress.output_values, (1, 2, 3))
+        self.assertEqual(progress.placed_count, 3)
+
+        with_column = parse_pipeline(
+            'result = df.withColumn("sorted", F.array_sort("values"))'
+        )
+        with_column_result = execute_pipeline(with_column, [{"values": [2, 1]}])
+        step = with_column_result.steps[0]
+        with_column_scene = build_scene(
+            step.before, step.operation, with_column.operations[0].arguments,
+            step.after, step.explanation,
+        )
+        self.assertEqual(with_column_scene.frames[-1].array_progress.output_values, (1, 2))
+
+    def test_with_column_scene_pairs_existing_and_updated_records(self):
+        pipeline = parse_pipeline(
+            'result = df.withColumn("next", F.col("value") + F.lit(1))'
+        )
+        result = execute_pipeline(pipeline, [{"value": 2}, {"value": 5}])
+        step = result.steps[0]
+        scene = build_scene(
+            step.before, step.operation, pipeline.operations[0].arguments, step.after, step.explanation
+        )
+        self.assertEqual(scene.frames[-1].highlighted_input, (1,))
+        self.assertEqual(scene.frames[-1].output_indices, (1,))
+        self.assertEqual(scene.output_dataframe[1]["next"], 6)
+
+    def test_join_and_window_scenes_keep_actual_output_rows(self):
+        join_pipeline = parse_pipeline('result = df.join(df2, on="id", how="left")')
+        joined = execute_pipeline(
+            join_pipeline,
+            [{"id": 1, "left": "a"}, {"id": 2, "left": "b"}],
+            {"df2": [{"id": 1, "right": "x"}]},
+        )
+        join_step = joined.steps[0]
+        join_scene = build_scene(
+            join_step.before,
+            join_step.operation,
+            join_step.parameters,
+            join_step.after,
+            join_step.explanation,
+        )
+        matched_frame = next(frame for frame in join_scene.frames if frame.phase == "Key match")
+        self.assertEqual(matched_frame.right_indices, (0,))
+        self.assertEqual(join_scene.output_dataframe[0]["right"], "x")
+
+        duplicate_join = execute_pipeline(
+            join_pipeline,
+            [{"id": 1, "left": "a"}, {"id": 1, "left": "b"}],
+            {"df2": [{"id": 1, "right": "x"}]},
+        )
+        duplicate_scene = build_scene(
+            duplicate_join.steps[0].before,
+            "join",
+            duplicate_join.steps[0].parameters,
+            duplicate_join.steps[0].after,
+            duplicate_join.steps[0].explanation,
+        )
+        left_rows = [frame for frame in duplicate_scene.frames if frame.phase == "Key match"]
+        self.assertEqual([frame.output_indices for frame in left_rows], [(0,), (1,)])
+
+        window_pipeline = parse_pipeline(
+            'result = df.withColumn("position", '
+            'F.row_number().over(Window.partitionBy("team").orderBy("score")))'
+        )
+        window_result = execute_pipeline(
+            window_pipeline,
+            [{"team": "a", "score": 3}, {"team": "a", "score": 1}],
+        )
+        window_step = window_result.steps[0]
+        window_scene = build_scene(
+            window_step.before,
+            window_step.operation,
+            window_pipeline.operations[0].arguments,
+            window_step.after,
+            window_step.explanation,
+        )
+        first_row_frame = next(
+            frame for frame in window_scene.frames
+            if frame.highlighted_input == (1,)
+        )
+        self.assertEqual(first_row_frame.output_indices, (1,))
+        self.assertEqual(window_scene.output_dataframe[1]["position"], 1)
+
+    def test_parser_retains_exact_operation_source_for_highlighting(self):
+        pipeline = parse_pipeline(
+            'result = df.filter(F.col("score") > 1).withColumn("next", F.col("score") + 1)'
+        )
+        self.assertEqual(
+            [operation.source_code for operation in pipeline.operations],
+            ['filter(F.col("score") > 1)', 'withColumn("next", F.col("score") + 1)'],
+        )
+
+    def test_select_sort_and_action_operations_each_have_scenes(self):
+        examples = (
+            ('result = df.select("value")', [{"value": 2}]),
+            ('result = df.orderBy("value")', [{"value": 2}, {"value": 1}]),
+            ('result = df.count()', [{"value": 2}]),
+        )
+        for code, rows in examples:
+            with self.subTest(code=code):
+                pipeline = parse_pipeline(code)
+                result = execute_pipeline(pipeline, rows)
+                step = result.steps[0]
+                scene = build_scene(
+                    step.before,
+                    step.operation,
+                    step.parameters,
+                    step.after,
+                    step.explanation,
+                )
+                self.assertTrue(scene.frames)
+                self.assertEqual(scene.input_dataframe, step.before)
+                self.assertEqual(scene.output_dataframe, step.after)
+
     def test_group_collect_set_array_sort_and_max_struct(self):
         pipeline = parse_pipeline(
             '''result = (
