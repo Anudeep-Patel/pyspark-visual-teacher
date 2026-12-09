@@ -1,11 +1,16 @@
 import unittest
+from unittest.mock import patch
 
 from app import _build_scenes, _player_refresh_interval
 from pyspark_teacher.animation import build_scene
 from pyspark_teacher.csv_io import parse_value, read_csv, rows_to_csv
 from pyspark_teacher.engine import execute_pipeline
 from pyspark_teacher.parser import PipelineError, parse_pipeline
-from pyspark_teacher.renderer import _operation_code_html, _struct_progress_html
+from pyspark_teacher.renderer import (
+    _operation_code_html,
+    _struct_progress_html,
+    render_operation_code,
+)
 from streamlit.testing.v1 import AppTest
 
 
@@ -159,6 +164,24 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("class='visual-code-line active'", code_html)
         self.assertIn("groupBy", code_html)
         self.assertIn("agg", code_html)
+
+    def test_operation_code_renderer_displays_and_escapes_all_operations(self):
+        operations = [
+            'filter(F.col("score") > 1)',
+            'select(\n    F.col("name"),\n    "</code><script>alert(1)</script>"\n)',
+        ]
+        with patch("pyspark_teacher.renderer.st.html") as render_html:
+            render_operation_code(operations, active_index=1)
+
+        rendered = render_html.call_args.args[0]
+        self.assertIn('filter(F.col(&quot;score&quot;) &gt; 1)', rendered)
+        self.assertIn(
+            '&quot;&lt;/code&gt;&lt;script&gt;alert(1)&lt;/script&gt;&quot;',
+            rendered,
+        )
+        self.assertIn('select(\n    F.col(&quot;name&quot;),', rendered)
+        self.assertEqual(rendered.count("class='visual-code-line active'"), 1)
+        self.assertIn("class='visual-code-line active'", rendered)
 
     def test_player_fragment_only_schedules_refresh_while_playing(self):
         self.assertIsNone(_player_refresh_interval(
