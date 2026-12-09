@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import BinaryIO, Callable, Iterator, Sequence
 
 import imageio_ffmpeg
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, features
 
 from .animation import AnimationScene
 from .narration import NarratedScene, NarrationTimeline
@@ -106,6 +106,61 @@ def _font(size: int, *, mono: bool = False) -> ImageFont.ImageFont:
         return ImageFont.truetype(font_name, size=size)
     except OSError:
         return ImageFont.load_default(size=size)
+
+
+def _subtitle_font(text: str, size: int) -> ImageFont.ImageFont:
+    has_telugu = any("\u0c00" <= character <= "\u0c7f" for character in text)
+    has_devanagari = any("\u0900" <= character <= "\u097f" for character in text)
+    if has_telugu and has_devanagari:
+        script = "Telugu and Devanagari"
+        candidates = (
+            "/usr/share/fonts/opentype/unifont/unifont.otf",
+            "/usr/share/fonts/truetype/noto/NotoSansTelugu-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansTelugu-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Regular.ttf",
+            "unifont.otf",
+        )
+    elif has_telugu:
+        script = "Telugu"
+        candidates = (
+            "/usr/share/fonts/truetype/noto/NotoSansTelugu-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansTelugu-Regular.ttf",
+            "/usr/share/fonts/opentype/unifont/unifont.otf",
+            "NotoSansTelugu-Regular.ttf",
+            "unifont.otf",
+        )
+    elif has_devanagari:
+        script = "Devanagari"
+        candidates = (
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSerif.ttf",
+            "NotoSansDevanagari-Regular.ttf",
+            "FreeSans.ttf",
+            "FreeSerif.ttf",
+        )
+    else:
+        return _font(size)
+
+    if not features.check_feature("raqm"):
+        raise VideoRenderError(
+            f"Pillow needs RAQM shaping support to render {script} subtitles."
+        )
+    for candidate in candidates:
+        try:
+            return ImageFont.truetype(
+                candidate,
+                size=size,
+                layout_engine=ImageFont.Layout.RAQM,
+            )
+        except OSError:
+            continue
+    raise VideoRenderError(
+        f"No Unicode subtitle font is installed for {script}. Install Noto Sans "
+        "for the required script or GNU FreeFont/Unifont fallback fonts."
+    )
 
 
 def _fit_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, width: int) -> str:
@@ -796,7 +851,7 @@ def _subtitle_font_size(config: VideoConfig) -> int:
 
 def _subtitle_lines(text: str, config: VideoConfig) -> list[str]:
     width, height = config.resolution
-    font = _font(_subtitle_font_size(config))
+    font = _subtitle_font(text, _subtitle_font_size(config))
     draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
     return _wrap(draw, text, font, round(width * 0.9), 10_000)
 
@@ -887,7 +942,7 @@ def _subtitle_cues(
 def _draw_subtitle(image: Image.Image, text: str) -> Image.Image:
     width, height = image.size
     scale = min(width / _CANVAS_WIDTH, height / _CANVAS_HEIGHT)
-    font = _font(_subtitle_font_size(VideoConfig(resolution=image.size)))
+    font = _subtitle_font(text, _subtitle_font_size(VideoConfig(resolution=image.size)))
     draw = ImageDraw.Draw(image, "RGBA")
     lines = text.splitlines()
     line_height = max(1, round(25 * scale))
@@ -1022,6 +1077,8 @@ def _embed_subtitles(video_path: Path, subtitle_path: Path) -> None:
                     "-y",
                     "-i",
                     str(video_path),
+                    "-sub_charenc",
+                    "UTF-8",
                     "-i",
                     str(subtitle_path),
                     "-map",
@@ -1256,12 +1313,14 @@ def _mux_narration_audio(
             delay_milliseconds = round(start_seconds * 1000)
             label = f"narration{index}"
             filters.append(
-                f"[{input_index}:a:0]adelay=delays={delay_milliseconds}:all=1[{label}]"
+                f"[{input_index}:a:0]loudnorm=I=-18:TP=-2:LRA=11,"
+                f"adelay=delays={delay_milliseconds}:all=1[{label}]"
             )
             labels.append(f"[{label}]")
         filters.append(
             "".join(labels)
-            + f"amix=inputs={len(labels)}:duration=longest:dropout_transition=0,"
+            + f"amix=inputs={len(labels)}:duration=longest:dropout_transition=0:normalize=0,"
+            + "aresample=48000,asetpts=N/SR/TB,"
             + f"apad=whole_dur={video_duration_seconds:.6f},"
             + f"atrim=duration={video_duration_seconds:.6f}[audio]"
         )

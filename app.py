@@ -385,6 +385,17 @@ def _narration_segments_for_scenes(
             expression_kinds,
             array_sort,
         )
+        subtitle_milestone_texts = (
+            milestone_texts
+            if ExplanationLanguage(language) == ExplanationLanguage.ENGLISH
+            else _curated_text_for_milestones(
+                scene,
+                ExplanationLanguage.ENGLISH,
+                style,
+                expression_kinds,
+                array_sort,
+            )
+        )
         milestones = _narration_milestones(
             scene,
             windowed=windowed,
@@ -409,12 +420,29 @@ def _narration_segments_for_scenes(
                 language=language,
                 style=style,
             )
+            subtitle_text = (
+                text
+                if ExplanationLanguage(language) == ExplanationLanguage.ENGLISH
+                else generate_milestone_explanation(
+                    event_names,
+                    aggregate_functions=aggregate_functions + (("array_sort",) if array_sort else ()),
+                    milestone_texts=subtitle_milestone_texts,
+                    include_input=scene_index == 0 and milestone_index == 0,
+                    include_transition=scene_index > 0 and milestone_index == 0,
+                    include_final=(
+                        scene_index == len(scenes) - 1
+                        and milestone_index == len(milestones) - 1
+                    ),
+                    language=ExplanationLanguage.ENGLISH,
+                    style=style,
+                )
+            )
             entries.append((
                 frame_index,
                 NarrationSegment(
                     text=text,
                     expected_duration_seconds=1,
-                    captions=(),
+                    captions=(CaptionCue(subtitle_text, 0, 1),),
                     language=ExplanationLanguage(language).value,
                     explanation_style=ExplanationStyle(style).value,
                 ),
@@ -458,7 +486,13 @@ async def _prepare_narration_timeline(
                     replace(
                         segment,
                         expected_duration_seconds=measured_duration,
-                        captions=(CaptionCue(segment.text, 0, measured_duration),),
+                        captions=(
+                            CaptionCue(
+                                segment.captions[0].text,
+                                0,
+                                measured_duration,
+                            ),
+                        ),
                         audio_file=audio_path,
                     ),
                 )

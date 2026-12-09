@@ -1,3 +1,4 @@
+import math
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -31,7 +32,7 @@ from pyspark_teacher.narration import (
     build_narration_timeline,
 )
 from pyspark_teacher.edge_tts_provider import EdgeTTSProvider
-from pyspark_teacher.video_renderer import VideoConfig
+from pyspark_teacher.video_renderer import VIDEO_FPS, VideoConfig, _subtitle_cues
 from pyspark_teacher.parser import parse_pipeline
 
 
@@ -270,6 +271,109 @@ class EdgeTTSProviderTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NarrationExportIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_all_audio_languages_generate_english_subtitles(self):
+        pipeline = parse_pipeline('result = df.filter("score > 0")')
+        result = execute_pipeline(pipeline, [{"score": 2}, {"score": -1}])
+        scenes = _build_scenes(result, pipeline)
+        voices = {
+            ExplanationLanguage.ENGLISH: "en-US-AriaNeural",
+            ExplanationLanguage.TELUGU: "te-IN-ShrutiNeural",
+            ExplanationLanguage.HINDI: "hi-IN-SwaraNeural",
+        }
+
+        for language, voice in voices.items():
+            with self.subTest(language=language):
+                requests = []
+
+                class FakeProvider:
+                    async def synthesize(self, request, output_path):
+                        requests.append(request)
+                        output_path.write_bytes(b"mock audio")
+                        return output_path
+
+                with TemporaryDirectory() as directory:
+                    with (
+                        patch("app.EdgeTTSProvider", return_value=FakeProvider()),
+                        patch("app.measure_audio_duration", return_value=1.1),
+                    ):
+                        timeline = await _prepare_narration_timeline(
+                            scenes,
+                            config=VideoConfig(frame_duration=0.5),
+                            language=language,
+                            style=ExplanationStyle.CONVERSATIONAL,
+                            voice=voice,
+                            rate="+0%",
+                            transition_duration_seconds=0,
+                            output_directory=Path(directory),
+                        )
+
+                segments = [
+                    segment
+                    for scene in timeline.scenes
+                    for segment in scene.segments
+                ]
+                self.assertEqual(len(requests), len(segments))
+                self.assertTrue(all(segment.language == language.value for segment in segments))
+                self.assertTrue(all(request.voice == voice for request in requests))
+                self.assertTrue(
+                    all(request.text == segment.text for request, segment in zip(requests, segments))
+                )
+                captions = [
+                    cue
+                    for scene in timeline.scenes
+                    for cue in scene.caption_cues()
+                ]
+                self.assertEqual(len(captions), len(segments))
+                for cue, segment in zip(captions, segments):
+                    self.assertTrue(
+                        any(
+                            term in cue.text.lower()
+                            for term in ("filter", "condition", "row", "output", "step")
+                        )
+                    )
+                    if language != ExplanationLanguage.ENGLISH:
+                        self.assertNotEqual(cue.text, segment.text)
+                    self.assertFalse(
+                        any(
+                            "\u0c00" <= character <= "\u0c7f"
+                            or "\u0900" <= character <= "\u097f"
+                            for character in cue.text
+                        )
+                    )
+                    self.assertAlmostEqual(
+                        cue.end_seconds - cue.start_seconds,
+                        1.1,
+                    )
+                config = VideoConfig(frame_duration=0.5)
+                render_cues = tuple(
+                    _subtitle_cues(scenes, (), config, timeline)
+                )
+                for caption in captions:
+                    expected_start = config.repeated_frames + round(
+                        caption.start_seconds * VIDEO_FPS
+                    )
+                    expected_end = config.repeated_frames + math.ceil(
+                        caption.end_seconds * VIDEO_FPS - 1e-9
+                    )
+                    pieces = tuple(
+                        cue
+                        for cue in render_cues
+                        if cue.start_frame >= expected_start
+                        and cue.end_frame <= expected_end
+                    )
+                    self.assertTrue(pieces)
+                    self.assertEqual(
+                        pieces[0].start_frame,
+                        expected_start,
+                    )
+                    self.assertEqual(pieces[-1].end_frame, expected_end)
+                    actual_words = [
+                        word
+                        for piece in pieces
+                        for word in piece.text.replace("\n", " ").split()
+                    ]
+                    self.assertEqual(actual_words, caption.text.split())
+
     async def test_sample_lesson_has_multiple_milestones_and_short_speech_gaps(self):
         pipeline = parse_pipeline(DEFAULT_CODE)
         result = execute_pipeline(pipeline, SAMPLE_ROWS)
@@ -413,7 +517,11 @@ class NarrationExportIntegrationTests(unittest.IsolatedAsyncioTestCase):
             timeline.scenes[1].segments[0].text,
             filter_segments[0].text,
         )
-        self.assertEqual(
+        self.assertIn(
+            "filter condition",
+            timeline.scenes[1].caption_cues()[0].text.lower(),
+        )
+        self.assertNotEqual(
             timeline.scenes[1].caption_cues()[0].text,
             timeline.scenes[1].segments[0].text,
         )

@@ -29,6 +29,7 @@ from pyspark_teacher.video_renderer import (
     VideoConfig,
     VideoRenderError,
     _code_tokens,
+    _embed_subtitles,
     _format_srt_timestamp,
     _iter_transition_frames,
     _mux_narration_audio,
@@ -37,9 +38,13 @@ from pyspark_teacher.video_renderer import (
     _render_summary_frame,
     _render_title_frame,
     _subtitle_cues,
+    _subtitle_font,
     _subtitle_font_size,
+    _subtitle_lines,
     _subtitle_pieces,
+    _SubtitleCue,
     _wrapped_code_rows,
+    _write_srt,
     animation_frame_repeat_counts,
     _visible_columns,
     _visible_row_indices,
@@ -228,6 +233,69 @@ class VideoRendererTests(unittest.TestCase):
             first_step,
         )
         self.assertLess(sum(ImageStat.Stat(difference).mean) / 3, 8)
+
+    def test_unicode_subtitles_render_and_round_trip_as_utf8(self):
+        captions = (
+            "Readable English captions",
+            "తెలుగు ఉపశీర్షిక",
+            "हिन्दी उपशीर्षक",
+        )
+        for caption in captions:
+            with self.subTest(caption=caption):
+                self.assertNotIn("\ufffd", caption)
+                font = _subtitle_font(caption, 24)
+                self.assertTrue(font.getmask(caption).getbbox())
+                self.assertTrue(_subtitle_lines(caption, self.config))
+                blank = Image.new("RGB", self.config.resolution, "#102030")
+                rendered = _draw_subtitle(blank.copy(), caption)
+                self.assertIsNotNone(ImageChops.difference(blank, rendered).getbbox())
+
+        subtitle_path = Path(self.temporary_directory.name) / "captions.srt"
+        _write_srt(
+            subtitle_path,
+            iter(
+                _SubtitleCue(index * 24, (index + 1) * 24, caption)
+                for index, caption in enumerate(captions)
+            ),
+        )
+        srt_bytes = subtitle_path.read_bytes()
+        srt_text = srt_bytes.decode("utf-8")
+        self.assertNotIn(b"?", srt_bytes)
+        self.assertNotIn("\ufffd", srt_text)
+        for caption in captions:
+            self.assertIn(caption, srt_text)
+
+        code = 'result = df.filter("score > 0")'
+        _, _, scenes = self._render_pipeline(code, [{"score": 1}])
+        video_path = Path(self.temporary_directory.name) / "unicode.mp4"
+        render_video(
+            scenes,
+            video_path,
+            title="Unicode subtitle test",
+            source_code=code,
+            config=replace(self.config, subtitle_mode="none"),
+        )
+        _embed_subtitles(video_path, subtitle_path)
+        extracted_path = Path(self.temporary_directory.name) / "extracted.srt"
+        subprocess.run(
+            [
+                imageio_ffmpeg.get_ffmpeg_exe(),
+                "-y",
+                "-i",
+                str(video_path),
+                "-map",
+                "0:s:0",
+                "-c:s",
+                "srt",
+                str(extracted_path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        extracted_text = extracted_path.read_bytes().decode("utf-8")
+        self.assertNotIn("\ufffd", extracted_text)
+        for caption in captions:
+            self.assertIn(caption, extracted_text)
 
     def test_subtitle_font_scales_and_burned_caption_uses_bottom_safe_area(self):
         sizes = {
@@ -702,6 +770,105 @@ class VideoRendererTests(unittest.TestCase):
                 f"adelay=delays={expected_delay_ms + config.transition_frame_count * 1000 // VIDEO_FPS}",
                 filter_complex,
             )
+
+    def test_narration_normalization_levels_unequal_segments_without_clipping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+            high_path = directory_path / "high.wav"
+            low_path = directory_path / "low.wav"
+            video_path = directory_path / "lesson.mp4"
+            for audio_path, volume in ((high_path, "0.8"), (low_path, "0.08")):
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"sine=frequency=440:duration=1:sample_rate=48000,volume={volume}",
+                        "-c:a",
+                        "pcm_s16le",
+                        str(audio_path),
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=320x180:d=4:r=24",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(video_path),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            segments = (
+                NarrationSegment(
+                    text="First synthetic spoken segment.",
+                    expected_duration_seconds=1,
+                    captions=(),
+                    audio_file=high_path,
+                    start_offset_seconds=0.5,
+                ),
+                NarrationSegment(
+                    text="Second synthetic spoken segment.",
+                    expected_duration_seconds=1,
+                    captions=(),
+                    audio_file=low_path,
+                    start_offset_seconds=2.5,
+                ),
+            )
+            timeline = build_narration_timeline(
+                ("scene-0",),
+                (4,),
+                {"scene-0": segments},
+                transition_duration_seconds=0,
+            )
+            config = replace(self.config, frame_duration=0.25)
+            _mux_narration_audio(video_path, timeline, config, 4)
+            self.assertAlmostEqual(measure_audio_duration(video_path), 4, delta=0.08)
+
+            mean_levels = []
+            peak_levels = []
+            for start in (1, 3):
+                measured = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-hide_banner",
+                        "-ss",
+                        str(start),
+                        "-i",
+                        str(video_path),
+                        "-t",
+                        "0.75",
+                        "-af",
+                        "volumedetect",
+                        "-f",
+                        "null",
+                        "-",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                mean_levels.append(
+                    float(measured.stderr.split("mean_volume: ", 1)[1].split(" dB", 1)[0])
+                )
+                peak_levels.append(
+                    float(measured.stderr.split("max_volume: ", 1)[1].split(" dB", 1)[0])
+                )
+            self.assertLessEqual(abs(mean_levels[0] - mean_levels[1]), 2.5)
+            self.assertTrue(all(-25 < level < -12 for level in mean_levels))
+            self.assertTrue(all(level < -1 for level in peak_levels))
 
     def test_subtitles_track_first_second_and_third_array_positions(self):
         code = 'result = df.select(F.array_sort("items").alias("items"))'
