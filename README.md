@@ -55,10 +55,11 @@ transitions; the rendered duration also includes the title and summary cards.
 - Transformations: `select`, `filter`, `where`, `withColumn`, `groupBy`,
   `agg`, `join`, and `orderBy` / `sort`
 - Aggregates: `collect_set`, `collect_list`, `count`, `sum`, `max`, `min`, and
-  `avg`, including `max(struct(...))`, `array_sort(collect_set/list(...))`, and
-  `groupBy(...).count()`
+  `avg`, including `max(struct(...))` with supported column expressions,
+  `array_sort(collect_set/list(...))`, and `groupBy(...).count()`
 - Column expressions: `col`, `lit`, arithmetic, comparisons, boolean `&` / `|`
   / `~`, `isin`, `between`, `isNull` / `isNotNull`, `array_sort`, and `alias`
+- Scalar functions: `length` on string and binary columns
 - Joins: inner (default), left, right, full/outer, left-semi, and left-anti,
   using a shared `on="key"` (or a list of shared key names)
 - Window expressions: `row_number`, `rank`, `dense_rank`, `lag`, `lead`, and
@@ -83,6 +84,8 @@ aggregation.
 - Array sorting places null elements last. `orderBy` uses Spark's default
   ascending-null-first and descending-null-last ordering. Window aggregates with
   ordering use Spark's default range-through-current-row frame, including peers.
+- Struct values used by `max(struct(...))` are compared lexicographically by
+  field; null fields sort below non-null fields, and later fields break ties.
 - Equi-join null keys do not match. For display, overlapping non-key columns
   from the right input receive a `_right` suffix (and a numeric suffix if needed).
 - Group and join output order is not guaranteed. Expected-output comparison

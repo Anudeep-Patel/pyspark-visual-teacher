@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
-from .engine import _compare_structs, _spark_compare_values, _sort_rows
+from .engine import _compare_structs, _eval_expression, _spark_compare_values, _sort_rows
 
 
 @dataclass(frozen=True)
@@ -287,6 +287,16 @@ def _aggregate_frames(
                 for index in input_indices:
                     value = inputs[index].get(column)
                     if value is None:
+                        frames.append(_basic_frame(
+                            "Null ignored",
+                            f"{function} ignores null values, so this row is not added to '{alias}'.",
+                            inputs,
+                            outputs,
+                            input_indices=(index,),
+                            output_indices=(),
+                            highlighted_input=(index,),
+                            groups=group_view,
+                        ))
                         continue
                     source_values.append(value)
                     value_key = _key(value)
@@ -369,10 +379,21 @@ def _aggregate_frames(
                 continue
 
             if function == "max_struct" and matching_outputs and input_indices:
+                struct_fields = tuple(_field(aggregate, "struct_fields", ()))
+                column_names = tuple(
+                    _field(field, "name", "") for field in struct_fields
+                ) or column_names
                 best_index: int | None = None
                 best_values: tuple[Any, ...] | None = None
                 for candidate_index in input_indices:
-                    candidate = tuple(inputs[candidate_index].get(name) for name in column_names)
+                    candidate = (
+                        tuple(
+                            _eval_expression(_field(field, "expression"), inputs[candidate_index])
+                            for field in struct_fields
+                        )
+                        if struct_fields
+                        else tuple(inputs[candidate_index].get(name) for name in column_names)
+                    )
                     previous_best = best_values
                     field_comparisons: list[StructFieldComparison] = []
                     comparison: int | None = None
@@ -687,6 +708,17 @@ def build_scene(
         frames = _array_sort_frames(operation, parameters, inputs, outputs)
         if not frames:
             frames = _window_frames(operation, parameters, inputs, outputs)
+        if not frames and operation == "select":
+            frames = [
+                _basic_frame(
+                    "Selected DataFrame",
+                    "The selected columns and aliases form this DataFrame from the actual output rows.",
+                    inputs,
+                    outputs,
+                    highlighted_output=_row_indices(outputs),
+                    generated_output=_row_indices(outputs),
+                )
+            ]
         if not frames and operation == "withColumn":
             paired = tuple(range(min(len(inputs), len(outputs))))
             frames = [

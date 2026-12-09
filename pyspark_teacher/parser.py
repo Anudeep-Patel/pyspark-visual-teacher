@@ -25,6 +25,7 @@ class Aggregate:
     alias: str
     expression: ColumnExpression | None = None
     sort_array: bool = False
+    struct_fields: tuple[StructField, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,12 @@ class Projection:
     column: str
     alias: str
     expression: ColumnExpression | None = None
+
+
+@dataclass(frozen=True)
+class StructField:
+    name: str
+    expression: ColumnExpression
 
 
 @dataclass(frozen=True)
@@ -98,6 +105,8 @@ class Pipeline:
                 expressions.append(value)
                 for argument in value.arguments:
                     visit(argument)
+            elif isinstance(value, StructField):
+                visit(value.expression)
             elif isinstance(value, Aggregate):
                 visit(value.expression)
             elif isinstance(value, Projection):
@@ -260,6 +269,8 @@ def _parse_expression(node: ast.AST) -> ColumnExpression:
             return ColumnExpression("literal", _literal(node.args[0]))
         if function == "array_sort" and len(node.args) == 1:
             return ColumnExpression("array_sort", None, (_parse_column_expression(node.args[0]),))
+        if function == "length" and len(node.args) == 1:
+            return ColumnExpression("length", None, (_parse_column_expression(node.args[0]),))
         if function in {"isnull", "isnotnull"} and isinstance(node.func, ast.Attribute):
             if node.args:
                 raise PipelineError(f"{function}() does not take arguments.")
@@ -364,8 +375,15 @@ def _parse_aggregate_expression(node: ast.AST, function: str) -> tuple[ColumnExp
         raise PipelineError(f"{function}() requires exactly one column.")
     argument = node.args[0]
     if function == "max" and isinstance(argument, ast.Call) and _function_name(argument.func).lower() == "struct":
-        columns = tuple(_column_name(item) for item in argument.args)
-        return ColumnExpression("aggregate", "max_struct", columns), alias
+        fields = []
+        for item in argument.args:
+            field_node, field_alias = _unwrap_alias(item)
+            field_expression = _parse_column_expression(field_node)
+            fields.append(StructField(
+                field_alias or _expression_name(field_expression),
+                field_expression,
+            ))
+        return ColumnExpression("aggregate", "max_struct", tuple(fields)), alias
     expression = _parse_column_expression(argument)
     if expression.kind != "column":
         raise PipelineError(f"{function}() requires a column reference.")
@@ -395,16 +413,36 @@ def _parse_aggregate(node: ast.AST) -> Aggregate:
     expression, nested_alias = _parse_aggregate_expression(node, function)
     alias = alias or nested_alias
     if expression.value == "max_struct":
-        columns = tuple(expression.arguments)
-        if not columns:
+        struct_fields = tuple(expression.arguments)
+        if not struct_fields:
             raise PipelineError("max(struct(...)) needs at least one field.")
+        columns = tuple(dict.fromkeys(
+            name
+            for field in struct_fields
+            for name in _expression_column_names(field.expression)
+        ))
     elif expression.arguments and expression.arguments[0].kind == "star":
         columns = ("*",)
     else:
         columns = (expression.arguments[0].value,)
-    return Aggregate(expression.value, columns, alias or (
-        "count" if columns == ("*",) else f"{expression.value}_{columns[0]}"
-    ), expression)
+    if columns:
+        default_column = columns[0]
+    elif expression.value == "max_struct":
+        default_column = struct_fields[0].name
+    else:
+        default_column = "*"
+    default_alias = (
+        "count"
+        if columns == ("*",)
+        else f"{expression.value}_{default_column}"
+    )
+    return Aggregate(
+        expression.value,
+        columns,
+        alias or default_alias,
+        expression,
+        struct_fields=struct_fields if expression.value == "max_struct" else (),
+    )
 
 
 def _parse_projection(node: ast.AST) -> Projection | str:
@@ -445,12 +483,22 @@ def _expression_name(expression: ColumnExpression) -> str:
         return f"({_expression_name(left)} {expression.value} {_expression_name(right)})"
     if expression.kind == "array_sort":
         return f"array_sort({_expression_name(expression.arguments[0])})"
+    if expression.kind == "length":
+        return f"length({_expression_name(expression.arguments[0])})"
     if expression.kind == "window":
         return expression.value[0]
     if expression.kind == "aggregate":
         column = expression.arguments[0].value if expression.arguments else "*"
         return f"{expression.value}({column})"
     return expression.kind
+
+
+def _expression_column_names(expression: ColumnExpression) -> tuple[str, ...]:
+    names = [expression.value] if expression.kind == "column" else []
+    for argument in expression.arguments:
+        if isinstance(argument, ColumnExpression):
+            names.extend(_expression_column_names(argument))
+    return tuple(names)
 
 
 def _parse_string_filter(node: ast.AST) -> ColumnExpression:

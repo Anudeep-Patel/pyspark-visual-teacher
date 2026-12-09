@@ -562,6 +562,161 @@ class PipelineTests(unittest.TestCase):
         )
         self.assertEqual([step.operation for step in result.steps], ["groupBy", "agg", "select"])
 
+    def test_dim_player_benchmark_semantics_and_animation(self):
+        pipeline = parse_pipeline(
+            '''result = (
+                df.groupBy("player_id")
+                  .agg(
+                      F.array_sort(F.collect_set("player_name")).alias("unique_names"),
+                      F.max(
+                          F.struct(
+                              F.length("player_name"),
+                              "player_name",
+                          )
+                      ).alias("longest"),
+                  )
+                  .select(
+                      F.col("player_id").alias("id"),
+                      F.col("unique_names").alias("player_names"),
+                      F.col("longest").alias("longest_player"),
+                  )
+            )'''
+        )
+        input_rows = [
+            {"player_id": 1, "player_name": "Amy"},
+            {"player_id": 1, "player_name": "Zoe"},
+            {"player_id": 1, "player_name": "Zoe"},
+            {"player_id": 1, "player_name": "Li"},
+            {"player_id": 1, "player_name": None},
+            {"player_id": 2, "player_name": "Eve"},
+            {"player_id": 2, "player_name": "Max"},
+            {"player_id": 2, "player_name": "Ray"},
+            {"player_id": 2, "player_name": None},
+            {"player_id": None, "player_name": "Kai"},
+            {"player_id": None, "player_name": "Uma"},
+            {"player_id": None, "player_name": "Kai"},
+            {"player_id": None, "player_name": None},
+            {"player_id": 3, "player_name": None},
+        ]
+        result = execute_pipeline(pipeline, input_rows)
+        expected = {
+            1: {
+                "id": 1,
+                "player_names": ["Amy", "Li", "Zoe"],
+                "longest_player": {
+                    "length(player_name)": 3,
+                    "player_name": "Zoe",
+                },
+            },
+            2: {
+                "id": 2,
+                "player_names": ["Eve", "Max", "Ray"],
+                "longest_player": {
+                    "length(player_name)": 3,
+                    "player_name": "Ray",
+                },
+            },
+            None: {
+                "id": None,
+                "player_names": ["Kai", "Uma"],
+                "longest_player": {
+                    "length(player_name)": 3,
+                    "player_name": "Uma",
+                },
+            },
+            3: {
+                "id": 3,
+                "player_names": [],
+                "longest_player": {
+                    "length(player_name)": None,
+                    "player_name": None,
+                },
+            },
+        }
+        self.assertEqual({row["id"]: row for row in result.rows}, expected)
+
+        scenes = _build_scenes(result, pipeline)
+        self.assertEqual(
+            [scene.operation for scene in scenes],
+            ["groupBy", "agg", "select"],
+        )
+        group_scene, aggregate_scene, select_scene = scenes
+        self.assertEqual(group_scene.frames[-1].groups[-1].label, "player_id=3")
+        null_id_assignment = next(
+            frame for frame in group_scene.frames
+            if frame.highlighted_input == (12,)
+        )
+        self.assertIn(
+            ("player_id=None", (9, 10, 11, 12)),
+            tuple((group.label, group.indices) for group in null_id_assignment.groups),
+        )
+        self.assertTrue(
+            any(frame.phase == "Duplicate removed" for frame in aggregate_scene.frames)
+        )
+        null_frames = [
+            frame for frame in aggregate_scene.frames if frame.phase == "Null ignored"
+        ]
+        self.assertGreaterEqual(len(null_frames), 4)
+        self.assertTrue(
+            all(frame.highlighted_input and not frame.output_indices for frame in null_frames)
+        )
+        sorted_frames = [
+            frame for frame in aggregate_scene.frames
+            if frame.phase == "Sorting array elements"
+        ]
+        self.assertTrue(sorted_frames)
+        self.assertEqual(sorted_frames[0].array_progress.output_values, ("Amy", "Li", "Zoe"))
+
+        struct_comparisons = [
+            frame for frame in aggregate_scene.frames
+            if frame.phase == "Comparing structs"
+        ]
+        zoe_tie_break = next(
+            frame for frame in struct_comparisons
+            if frame.struct_progress.candidate_values == (3, "Zoe")
+        )
+        self.assertEqual(
+            tuple(field.column for field in zoe_tie_break.struct_progress.field_comparisons),
+            ("length(player_name)", "player_name"),
+        )
+        self.assertEqual(
+            tuple(field.comparison for field in zoe_tie_break.struct_progress.field_comparisons),
+            (0, 1),
+        )
+        null_struct_candidate = next(
+            frame for frame in struct_comparisons
+            if frame.struct_progress.candidate_values == (None, None)
+        )
+        self.assertEqual(
+            null_struct_candidate.struct_progress.field_comparisons[0].comparison,
+            -1,
+        )
+        winners = [
+            frame for frame in aggregate_scene.frames
+            if frame.phase == "Selected maximum struct"
+        ]
+        self.assertEqual(len(winners), 4)
+        self.assertTrue(all(frame.generated_output for frame in winners))
+        self.assertEqual(select_scene.output_dataframe, result.rows)
+        self.assertEqual(select_scene.frames[-1].phase, "Selected DataFrame")
+        self.assertEqual(select_scene.frames[-1].highlighted_output, (0, 1, 2, 3))
+
+        rendered_scenes = AppTest.from_function(
+            _render_scenes_in_streamlit,
+            args=(scenes,),
+            default_timeout=30,
+        ).run()
+        self.assertEqual(rendered_scenes.exception, [])
+
+        sort_pipeline = parse_pipeline(
+            'result = df.select(F.array_sort("names").alias("names"))'
+        )
+        sorted_result = execute_pipeline(
+            sort_pipeline,
+            [{"names": ["Zoe", None, "Amy", None]}],
+        )
+        self.assertEqual(sorted_result.rows[0]["names"], ["Amy", "Zoe", None, None])
+
     def test_filter_string_and_column_expression(self):
         pipeline = parse_pipeline(
             'result = df.filter("score >= 4 and team != \'blue\'").select("team")'

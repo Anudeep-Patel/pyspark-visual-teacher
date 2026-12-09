@@ -8,7 +8,16 @@ from dataclasses import asdict, dataclass
 from functools import cmp_to_key
 from typing import Any, Callable
 
-from .parser import Aggregate, ColumnExpression, Operation, OrderColumn, Pipeline, Projection, WindowSpec
+from .parser import (
+    Aggregate,
+    ColumnExpression,
+    Operation,
+    OrderColumn,
+    Pipeline,
+    Projection,
+    StructField,
+    WindowSpec,
+)
 
 
 @dataclass(frozen=True)
@@ -102,6 +111,13 @@ def _eval_expression(expression: ColumnExpression, row: dict[str, Any]) -> Any:
             return sorted(value, key=lambda item: (item is None, item))
         except TypeError as error:
             raise ValueError("array_sort() cannot order these array element types.") from error
+    if kind == "length":
+        value = _eval_expression(expression.arguments[0], row)
+        if value is None:
+            return None
+        if not isinstance(value, (str, bytes, bytearray)):
+            raise ValueError("length() requires a string or binary column.")
+        return len(value)
     if kind == "null_check":
         value = _eval_expression(expression.arguments[0], row)
         return value is None if expression.value == "isnull" else value is not None
@@ -236,10 +252,20 @@ def _sort_rows(rows: list[dict[str, Any]], ordering: tuple[OrderColumn, ...]) ->
 def _aggregate_value(rows: list[dict[str, Any]], aggregate: Aggregate) -> Any:
     function = aggregate.function
     if function == "max_struct":
-        values = [tuple(_column(row, column) for column in aggregate.columns) for row in rows]
+        fields = aggregate.struct_fields or tuple(
+            StructField(column, ColumnExpression("column", column))
+            for column in aggregate.columns
+        )
+        values = [
+            tuple(_eval_expression(field.expression, row) for field in fields)
+            for row in rows
+        ]
         if not values:
             return None
-        return dict(zip(aggregate.columns, max(values, key=cmp_to_key(_compare_structs))))
+        return dict(zip(
+            (field.name for field in fields),
+            max(values, key=cmp_to_key(_compare_structs)),
+        ))
     column = aggregate.columns[0]
     values = [None if column == "*" else _column(row, column) for row in rows]
     non_null = [value for value in values if value is not None]
