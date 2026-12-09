@@ -269,6 +269,18 @@ class VideoRendererTests(unittest.TestCase):
         self.assertFalse(has_subtitle_stream(clean_path))
         self.assertTrue(rendered.subtitle_path.is_file())
         self.assertTrue(clean.subtitle_path.is_file())
+        embedded_probe = subprocess.run(
+            [imageio_ffmpeg.get_ffmpeg_exe(), "-i", str(embedded_path)],
+            capture_output=True,
+            text=True,
+        )
+        subtitle_streams = [
+            line
+            for line in embedded_probe.stderr.splitlines()
+            if "Subtitle:" in line
+        ]
+        self.assertEqual(len(subtitle_streams), 1)
+        self.assertNotIn("(default)", subtitle_streams[0])
 
         def first_frame(path):
             frames = imageio_ffmpeg.read_frames(str(path), pix_fmt="rgb24")

@@ -5,13 +5,14 @@ from __future__ import annotations
 import io
 import math
 import re
+import struct
 import subprocess
 import tempfile
 import token
 import tokenize
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, Sequence
+from typing import BinaryIO, Callable, Iterator, Sequence
 
 import imageio_ffmpeg
 from PIL import Image, ImageDraw, ImageFont
@@ -864,6 +865,92 @@ def _draw_subtitle(image: Image.Image, text: str) -> Image.Image:
     return image
 
 
+def _mp4_boxes(
+    file: BinaryIO,
+    start: int,
+    end: int,
+) -> Iterator[tuple[int, int, bytes, int]]:
+    offset = start
+    while offset + 8 <= end:
+        file.seek(offset)
+        header = file.read(8)
+        size, box_type = struct.unpack(">I4s", header)
+        header_size = 8
+        if size == 1:
+            extended_size = file.read(8)
+            if len(extended_size) != 8:
+                raise VideoRenderError("The MP4 contains an incomplete extended box.")
+            size = struct.unpack(">Q", extended_size)[0]
+            header_size = 16
+        elif size == 0:
+            size = end - offset
+        if size < header_size or offset + size > end:
+            raise VideoRenderError("The MP4 contains an invalid box size.")
+        yield offset, size, box_type, header_size
+        offset += size
+
+
+def _disable_mp4_subtitle_track(video_path: Path) -> None:
+    with video_path.open("r+b") as video_file:
+        video_size = video_path.stat().st_size
+        moov = next(
+            (
+                box
+                for box in _mp4_boxes(video_file, 0, video_size)
+                if box[2] == b"moov"
+            ),
+            None,
+        )
+        if moov is None:
+            raise VideoRenderError("The MP4 has no movie metadata box.")
+        subtitle_flags_offset: int | None = None
+        for trak in _mp4_boxes(
+            video_file,
+            moov[0] + moov[3],
+            moov[0] + moov[1],
+        ):
+            if trak[2] != b"trak":
+                continue
+            track_boxes = tuple(
+                _mp4_boxes(video_file, trak[0] + trak[3], trak[0] + trak[1])
+            )
+            track_header = next(
+                (box for box in track_boxes if box[2] == b"tkhd"),
+                None,
+            )
+            media = next((box for box in track_boxes if box[2] == b"mdia"), None)
+            if track_header is None or media is None:
+                continue
+            handler = next(
+                (
+                    box
+                    for box in _mp4_boxes(
+                        video_file,
+                        media[0] + media[3],
+                        media[0] + media[1],
+                    )
+                    if box[2] == b"hdlr"
+                ),
+                None,
+            )
+            if handler is None:
+                continue
+            video_file.seek(handler[0] + handler[3] + 8)
+            if video_file.read(4) == b"sbtl":
+                subtitle_flags_offset = track_header[0] + track_header[3] + 3
+                break
+        if subtitle_flags_offset is None:
+            raise VideoRenderError("The MP4 has no selectable mov_text subtitle track.")
+
+        # The MOV muxer enables the only subtitle track even when its disposition is cleared.
+        video_file.seek(subtitle_flags_offset)
+        flags = video_file.read(1)
+        if len(flags) != 1:
+            raise VideoRenderError("The MP4 subtitle track header is incomplete.")
+        video_file.seek(subtitle_flags_offset)
+        video_file.write(bytes((flags[0] & ~1,)))
+
+
 def _embed_subtitles(video_path: Path, subtitle_path: Path) -> None:
     temporary_path: Path | None = None
     try:
@@ -891,10 +978,10 @@ def _embed_subtitles(video_path: Path, subtitle_path: Path) -> None:
                     "copy",
                     "-c:s",
                     "mov_text",
+                    "-disposition:s:0",
+                    "0",
                     "-metadata:s:0",
                     "language=eng",
-                    "-disposition:s:0",
-                    "default",
                     "-movflags",
                     "+faststart",
                     str(temporary_path),
@@ -910,6 +997,7 @@ def _embed_subtitles(video_path: Path, subtitle_path: Path) -> None:
             ) from error
         if not temporary_path.is_file() or temporary_path.stat().st_size == 0:
             raise VideoRenderError("FFmpeg produced an empty subtitled MP4.")
+        _disable_mp4_subtitle_track(temporary_path)
         temporary_path.replace(video_path)
     finally:
         if temporary_path is not None:
