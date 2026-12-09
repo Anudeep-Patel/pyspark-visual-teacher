@@ -115,6 +115,7 @@ def _render_video_export(
     source_code: str,
     title: str,
     signature: str,
+    final_dataframe: tuple[dict[str, Any], ...],
 ) -> None:
     if not scenes:
         return
@@ -124,7 +125,7 @@ def _render_video_export(
         "720p · 1280 × 720": (1280, 720),
         "1080p · 1920 × 1080": (1920, 1080),
     }
-    controls = st.columns(4)
+    controls = st.columns(5)
     resolution = controls[0].selectbox("Resolution", tuple(resolutions), index=1)
     frame_duration = controls[1].select_slider(
         "Frame duration",
@@ -148,11 +149,18 @@ def _render_video_export(
             28: "Smaller file",
         }[value],
     )
+    transition_duration = controls[4].select_slider(
+        "Scene transition",
+        options=(0.0, 0.25, 0.35, 0.5, 0.75),
+        value=0.35,
+        format_func=lambda value: "Off" if value == 0 else f"{value:g} s",
+    )
     config = VideoConfig(
         resolution=resolutions[resolution],
         frame_duration=frame_duration,
         playback_speed=playback_speed,
         quality=quality,
+        transition_duration=transition_duration,
     )
     video_signature = hashlib.sha256(
         f"{signature}:{source_code}:{config}".encode("utf-8")
@@ -173,6 +181,7 @@ def _render_video_export(
                     title=title,
                     source_code=source_code,
                     config=config,
+                    final_dataframe=final_dataframe,
                     progress_callback=lambda completed, total: progress.progress(
                         completed / total,
                         text=f"Rendering animation frame {completed} of {total}...",
@@ -184,21 +193,25 @@ def _render_video_export(
                         "Choose a lower resolution or shorter frame duration."
                     )
                 video_bytes = output_path.read_bytes()
+                subtitle_bytes = result.subtitle_path.read_bytes()
             saved_video = {
                 "signature": video_signature,
                 "data": video_bytes,
+                "subtitles": subtitle_bytes,
                 "duration": result.duration_seconds,
             }
             st.session_state.video_export = saved_video
             st.success(
                 f"MP4 ready · {result.duration_seconds:.1f} seconds · "
-                f"{len(video_bytes) / (1024 * 1024):.1f} MB. No audio track is included."
+                f"{len(video_bytes) / (1024 * 1024):.1f} MB. "
+                "An SRT subtitle file is included; no audio track is included."
             )
         except (OSError, VideoRenderError) as error:
             st.error(f"Video rendering failed: {error}")
 
     if isinstance(saved_video, dict) and saved_video.get("signature") == video_signature:
         _render_video_download(saved_video["data"], video_signature)
+        _render_subtitle_download(saved_video["subtitles"], video_signature)
 
 
 def _render_video_download(video_bytes: bytes, signature: str) -> None:
@@ -208,6 +221,16 @@ def _render_video_download(video_bytes: bytes, signature: str) -> None:
         file_name="pyspark-visual-lesson.mp4",
         mime="video/mp4",
         key=f"download_video_{signature}",
+    )
+
+
+def _render_subtitle_download(subtitle_bytes: bytes, signature: str) -> None:
+    st.download_button(
+        "Download subtitles (SRT)",
+        data=subtitle_bytes,
+        file_name="pyspark-visual-lesson.srt",
+        mime="application/x-subrip",
+        key=f"download_subtitles_{signature}",
     )
 
 
@@ -413,6 +436,7 @@ def main() -> None:
             hashlib.sha256(
                 json.dumps(result.history, sort_keys=True, default=str).encode("utf-8")
             ).hexdigest()[:16],
+            result.rows,
         )
         st.subheader("Final output")
         _show_rows(result.rows)

@@ -22,11 +22,33 @@ operation explanation. Previous/Next step through individual frames and cross
 transformation boundaries. Grouped rows accumulate by key; collection,
 duplicate-removal, struct comparison, and array-sort scenes use values from the
 engine's actual before/after DataFrames. The structured history can be
-downloaded as JSON, and the final output can be downloaded as CSV. Use
-**Export lesson as MP4** to render those same scene frames as an H.264 video.
-Resolution, frame duration, playback speed, and quality are configurable; MP4
-generation shows progress and the finished video can be downloaded. Videos
-include no audio track.
+downloaded as JSON, and the final output can be downloaded as CSV.
+
+### Export an educational MP4
+
+1. Enter a supported PySpark transformation chain and provide input data (or
+   keep the built-in sample). For a join, upload the second input CSV too.
+2. Under **Export lesson as MP4**, select a 16:9 resolution (480p, 720p, or
+   1080p), the duration of each animation state, playback speed, H.264 quality,
+   and scene transition duration. Set the transition to **Off** to disable
+   cross-fades.
+3. Select **Generate MP4** and follow the progress indicator. The exported
+   video contains an introductory title, the existing history-backed
+   `AnimationScene` frames, transitions between scenes, and a final DataFrame
+   summary. DataFrame tables show row counts, visible column names and values;
+   larger tables indicate how many rows/columns are omitted from the slide.
+   Active transformation source lines use syntax colors and a highlighted
+   operation.
+4. Download the MP4 and its accompanying SRT subtitles separately. Subtitle
+   cues are timed to the intro, each scene explanation, and the final summary.
+   Both downloads are available after rendering; changing lesson data or
+   export settings requires generating a new video.
+
+MP4 is H.264 with `yuv420p` pixel format for broad desktop/mobile player
+compatibility. Rendering is streamed frame-by-frame to limit memory use, and
+temporary files are removed when rendering fails. Videos have no audio or
+narration. Playback speed changes the duration of animation states and
+transitions; the rendered duration also includes the title and summary cards.
 
 ## Supported subset
 
